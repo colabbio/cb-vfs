@@ -3,10 +3,13 @@ package vfs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -14,31 +17,33 @@ import (
 	"go.uber.org/zap"
 )
 
-// S3Fetcher implements RemoteFetcher for AWS S3 (and S3-compatible) objects.
-// It reads byte ranges using the S3 GetObject API with the Range header,
-// enabling the FUSE VFS to lazily stream large files (BAM, VCF, model weights)
-// from S3 without pre-downloading.
-//
-// Supports custom endpoints for S3-compatible stores (MinIO, Ceph, LocalStack).
-// Thread-safe for concurrent block reads.
+// S3Fetcher implements RemoteFetcher for AWS S3 (and S3-compatible) objects
+// with a high-concurrency HTTP transport and bounded per-attempt timeouts.
 type S3Fetcher struct {
-	client     *s3.Client
-	log        *zap.Logger
-	mu         sync.Mutex
-	fetchCount int64
-	bytesRead  int64
+	client       *s3.Client
+	log          *zap.Logger
+	mu           sync.Mutex
+	blockTimeout time.Duration
+	maxAttempts  int
+	fetchCount   int64
+	bytesRead    int64
 }
 
-// NewS3Fetcher creates an S3Fetcher. If client is nil, one is created lazily
-// using the default AWS credential chain (env vars, ~/.aws, IRSA, etc.).
+// NewS3Fetcher creates an S3Fetcher.
 func NewS3Fetcher(client *s3.Client, log *zap.Logger) *S3Fetcher {
+	if log == nil {
+		log = zap.NewNop()
+	}
 	return &S3Fetcher{
-		client: client,
-		log:    log,
+		client:       client,
+		log:          log,
+		blockTimeout: DefaultBlockFetchTimeout,
+		maxAttempts:  defaultBlockMaxAttempts,
 	}
 }
 
-// Init lazily initialises the S3 client on first use.
+// Init lazily initialises the S3 client with a high-concurrency HTTP connection pool
+// (MaxIdleConnsPerHost=64 instead of Go's default 2) to prevent WAN Range head-of-line blocking.
 func (f *S3Fetcher) Init(ctx context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -47,18 +52,21 @@ func (f *S3Fetcher) Init(ctx context.Context) error {
 		return nil
 	}
 
-	cfg, err := awsconfig.LoadDefaultConfig(ctx)
+	httpClient := &http.Client{
+		Transport: NewTunedHTTPTransport(),
+	}
+
+	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithHTTPClient(httpClient))
 	if err != nil {
 		return fmt.Errorf("s3 fetcher: load AWS config: %w", err)
 	}
 
 	f.client = s3.NewFromConfig(cfg)
-	f.log.Info("S3 fetcher initialized (lazy)")
+	f.log.Info("S3 fetcher initialized with tuned connection pool")
 	return nil
 }
 
-// FetchBlock reads a byte range from an S3 object.
-// The remoteRef must be in the form "s3://bucket/key/path".
+// FetchBlock reads a byte range from an S3 object with bounded per-attempt timeout and retry backoff.
 func (f *S3Fetcher) FetchBlock(ctx context.Context, remoteRef string, offset, length int64) ([]byte, error) {
 	if err := f.Init(ctx); err != nil {
 		return nil, err
@@ -69,9 +77,42 @@ func (f *S3Fetcher) FetchBlock(ctx context.Context, remoteRef string, offset, le
 		return nil, err
 	}
 
-	// Build Range header: "bytes=offset-end" (inclusive)
 	rangeHeader := fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
+	timeout := f.blockTimeout
+	if timeout <= 0 {
+		timeout = DefaultBlockFetchTimeout
+	}
+	attempts := f.maxAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
 
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		data, err := f.fetchRangeOnce(attemptCtx, bucket, key, rangeHeader, length)
+		cancel()
+		if err == nil {
+			return data, nil
+		}
+		lastErr = err
+		if errors.Is(err, context.Canceled) || attempt == attempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(attempt*150) * time.Millisecond):
+		}
+	}
+	return nil, lastErr
+}
+
+func (f *S3Fetcher) fetchRangeOnce(ctx context.Context, bucket, key, rangeHeader string, length int64) ([]byte, error) {
 	out, err := f.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
@@ -107,7 +148,10 @@ func (f *S3Fetcher) FileSize(ctx context.Context, remoteRef string) (int64, erro
 		return 0, err
 	}
 
-	head, err := f.client.HeadObject(ctx, &s3.HeadObjectInput{
+	headCtx, cancel := context.WithTimeout(ctx, DefaultBlockFetchTimeout)
+	defer cancel()
+
+	head, err := f.client.HeadObject(headCtx, &s3.HeadObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
 	})
@@ -121,19 +165,14 @@ func (f *S3Fetcher) FileSize(ctx context.Context, remoteRef string) (int64, erro
 	return 0, nil
 }
 
-// FetchCount returns the total number of fetch operations.
 func (f *S3Fetcher) FetchCount() int64 {
 	return atomic.LoadInt64(&f.fetchCount)
 }
 
-// BytesRead returns the total bytes fetched from S3.
 func (f *S3Fetcher) BytesRead() int64 {
 	return atomic.LoadInt64(&f.bytesRead)
 }
 
-// ─── URI Parsing ─────────────────────────────────────────────────────────────
-
-// parseS3URI extracts bucket and key from an "s3://bucket/key" URI.
 func parseS3URI(uri string) (bucket, key string, err error) {
 	const prefix = "s3://"
 	if len(uri) <= len(prefix) || uri[:len(prefix)] != prefix {

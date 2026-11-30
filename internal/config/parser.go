@@ -8,8 +8,16 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Load reads and validates a vfs.yaml file, returning a parsed VFSConfig.
+// Load reads, resolves symbolic upstream_ref bindings (via COLABBIO_PROXY_CONFIG_PATH or cluster DNS),
+// and validates a vfs.yaml file.
 func Load(path string) (*VFSConfig, error) {
+	return LoadWithProxies(path, "")
+}
+
+// LoadWithProxies reads a vfs.yaml file, resolves any proxy:// upstream_ref declarations
+// against the optional proxiesPath (falling back to COLABBIO_PROXY_CONFIG_PATH, env vars,
+// and in-cluster DNS), and validates the resulting configuration.
+func LoadWithProxies(path string, proxiesPath string) (*VFSConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading config %q: %w", path, err)
@@ -21,6 +29,14 @@ func Load(path string) (*VFSConfig, error) {
 	var cfg VFSConfig
 	if err := yaml.Unmarshal([]byte(expanded), &cfg); err != nil {
 		return nil, fmt.Errorf("parsing config %q: %w", path, err)
+	}
+
+	proxyManifest, err := LoadProxyManifest(proxiesPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := ResolveUpstreamRefs(&cfg, proxyManifest); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 
 	if err := validate(&cfg); err != nil {

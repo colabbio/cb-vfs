@@ -24,8 +24,9 @@ import (
 )
 
 var (
-	cfgPath string
-	log     *zap.Logger
+	cfgPath     string
+	proxiesPath string
+	log         *zap.Logger
 )
 
 func main() {
@@ -42,6 +43,7 @@ func main() {
 		Short: "MedVFS — Medical Virtual File System for ML pipelines",
 	}
 	root.PersistentFlags().StringVarP(&cfgPath, "config", "c", "vfs.yaml", "path to vfs.yaml")
+	root.PersistentFlags().StringVar(&proxiesPath, "proxies", "", "optional path to Layer-L1 proxies.yaml (falls back to COLABBIO_PROXY_CONFIG_PATH)")
 
 	root.AddCommand(cmdSetup(), cmdValidate(), cmdVersion(), cmdServe())
 
@@ -56,7 +58,7 @@ func cmdSetup() *cobra.Command {
 		Use:   "setup",
 		Short: "Materialise data sources into the output directory",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load(cfgPath)
+			cfg, err := config.LoadWithProxies(cfgPath, proxiesPath)
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
@@ -90,7 +92,7 @@ func cmdValidate() *cobra.Command {
 		Use:   "validate",
 		Short: "Validate a vfs.yaml configuration file",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load(cfgPath)
+			cfg, err := config.LoadWithProxies(cfgPath, proxiesPath)
 			if err != nil {
 				return err
 			}
@@ -236,7 +238,7 @@ func cmdServe() *cobra.Command {
   3. Watches for new files arriving from streaming adapters
   4. Provides an HTTP file proxy fallback for non-FUSE environments`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load(cfgPath)
+			cfg, err := config.LoadWithProxies(cfgPath, proxiesPath)
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}

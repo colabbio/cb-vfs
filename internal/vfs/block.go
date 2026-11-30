@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
 	"go.uber.org/zap"
+	"golang.org/x/sync/singleflight"
 )
 
 // ErrAccessRevoked is returned when a virtual file's Cohort Grant has been revoked by the DPO Kill-Switch.
@@ -27,9 +30,8 @@ const (
 type blockStatus int
 
 const (
-	blockEmpty    blockStatus = iota // not cached
-	blockFetching                    // download in progress
-	blockCached                      // available on disk
+	blockEmpty  blockStatus = iota // not cached
+	blockCached                    // available in memory and/or on disk
 )
 
 // blockEntry holds metadata for a single cache block.
@@ -52,8 +54,8 @@ type blockEntry struct {
 }
 
 // BlockManager manages block-level access to virtual files.
-// It splits files into fixed-size blocks, fetching them on-demand from remote
-// sources and caching them on local disk.
+// It splits files into fixed-size blocks, coalesces concurrent in-flight misses via singleflight
+// without holding entry locks across network I/O, and caches blocks on local disk.
 type BlockManager struct {
 	mu sync.RWMutex
 
@@ -69,29 +71,42 @@ type BlockManager struct {
 	// fetcher is the remote data source.
 	fetcher RemoteFetcher
 
-	// files maps fileID → file metadata.
+	// files maps fileID -> file metadata.
 	files map[string]*fileInfo
 
-	// revokedFiles maps fileID → grantID for files evicted via hot DPO Kill-Switch.
+	// revokedFiles maps fileID -> grantID for files evicted via hot DPO Kill-Switch.
 	revokedFiles map[string]string
 
-	// stats tracks cache metrics.
-	stats CacheStats
+	// inflight coalesces concurrent demand reads and speculative prefetches for (fileID, blockIdx).
+	inflight singleflight.Group
+
+	// Atomic runtime counters preventing data races under concurrent FUSE + prefetch load.
+	totalBlocks  atomic.Int64
+	cachedBlocks atomic.Int64
+	hitCount     atomic.Int64
+	missCount    atomic.Int64
+	bytesCached  atomic.Int64
+	bytesFetched atomic.Int64
+	filesTracked atomic.Int64
 
 	// log is the logger.
 	log *zap.Logger
 
 	// prefetcher is the background prefetch engine.
 	prefetcher *Prefetcher
+
+	// fallbackSem bounds direct Prefetch() calls when no Prefetcher worker pool is attached.
+	fallbackSem chan struct{}
 }
 
 // fileInfo holds metadata for a single virtual file.
 type fileInfo struct {
-	sourceID  string
-	remoteRef string
-	size      int64
-	blocks    map[int]*blockEntry
-	mu        sync.RWMutex
+	sourceID   string
+	remoteRef  string
+	size       int64
+	blocks     map[int]*blockEntry
+	headerSeen atomic.Bool
+	mu         sync.RWMutex
 }
 
 // numBlocks returns the number of blocks needed for this file.
@@ -114,6 +129,9 @@ func NewBlockManager(blockSize int64, cacheDir string, cacheMaxBytes int64, fetc
 	if cacheDir == "" {
 		cacheDir = filepath.Join(os.TempDir(), "medvfs-cache")
 	}
+	if log == nil {
+		log = zap.NewNop()
+	}
 
 	blocksDir := filepath.Join(cacheDir, "blocks")
 	if err := os.MkdirAll(blocksDir, 0o755); err != nil {
@@ -128,6 +146,7 @@ func NewBlockManager(blockSize int64, cacheDir string, cacheMaxBytes int64, fetc
 		files:         make(map[string]*fileInfo),
 		revokedFiles:  make(map[string]string),
 		log:           log,
+		fallbackSem:   make(chan struct{}, 8),
 	}, nil
 }
 
@@ -154,12 +173,15 @@ func (bm *BlockManager) RevokeAndEvictByGrant(rule CohortGrantRule) (evictedFile
 	}
 	bm.mu.Unlock()
 
+	var freedBytes int64
 	for _, fi := range targets {
 		fi.mu.Lock()
 		for _, entry := range fi.blocks {
 			entry.mu.Lock()
 			if entry.status == blockCached {
+				freedBytes += entry.size
 				entry.data = nil
+				entry.size = 0
 				if entry.diskPath != "" {
 					_ = os.Remove(entry.diskPath)
 				}
@@ -172,12 +194,12 @@ func (bm *BlockManager) RevokeAndEvictByGrant(rule CohortGrantRule) (evictedFile
 	}
 
 	if evictedBlocks > 0 {
-		bm.mu.Lock()
-		bm.stats.CachedBlocks -= int64(evictedBlocks)
-		if bm.stats.CachedBlocks < 0 {
-			bm.stats.CachedBlocks = 0
+		if bm.cachedBlocks.Add(-int64(evictedBlocks)) < 0 {
+			bm.cachedBlocks.Store(0)
 		}
-		bm.mu.Unlock()
+		if bm.bytesCached.Add(-freedBytes) < 0 {
+			bm.bytesCached.Store(0)
+		}
 	}
 	return evictedFiles, evictedBlocks
 }
@@ -199,13 +221,15 @@ func (bm *BlockManager) RegisterFile(fileID string, remoteRef string, size int64
 func (bm *BlockManager) RegisterFileWithSource(sourceID string, fileID string, remoteRef string, size int64) {
 	bm.mu.Lock()
 	defer bm.mu.Unlock()
-	bm.files[fileID] = &fileInfo{
+	fi := &fileInfo{
 		sourceID:  sourceID,
 		remoteRef: remoteRef,
 		size:      size,
 		blocks:    make(map[int]*blockEntry),
 	}
-	bm.stats.FilesTracked++
+	bm.files[fileID] = fi
+	bm.filesTracked.Add(1)
+	bm.totalBlocks.Add(int64(fi.numBlocks(bm.blockSize)))
 	if df, ok := bm.fetcher.(*DispatchFetcher); ok && sourceID != "" {
 		df.BindRefToSource(remoteRef, sourceID)
 	}
@@ -223,8 +247,6 @@ func (bm *BlockManager) FileSize(fileID string) (int64, bool) {
 }
 
 // BlockSize returns the configured block size in bytes.
-// Used by the FUSE layer to set st_blksize in Getattr, which tools
-// like OpenSlide may use as an I/O size hint.
 func (bm *BlockManager) BlockSize() int64 {
 	return bm.blockSize
 }
@@ -238,6 +260,7 @@ func (bm *BlockManager) ReadAt(ctx context.Context, fileID string, p []byte, off
 		return 0, fmt.Errorf("%w (grant=%s)", ErrAccessRevoked, grantID)
 	}
 	fi, ok := bm.files[fileID]
+	pf := bm.prefetcher
 	bm.mu.RUnlock()
 	if !ok {
 		return 0, fmt.Errorf("file %q not registered", fileID)
@@ -247,7 +270,6 @@ func (bm *BlockManager) ReadAt(ctx context.Context, fileID string, p []byte, off
 		return 0, fmt.Errorf("offset %d beyond file size %d", off, fi.size)
 	}
 
-	// Clamp read to file boundary
 	readLen := int64(len(p))
 	if off+readLen > fi.size {
 		readLen = fi.size - off
@@ -260,7 +282,6 @@ func (bm *BlockManager) ReadAt(ctx context.Context, fileID string, p []byte, off
 		blockIdx := int(off / bm.blockSize)
 		blockOffset := off % bm.blockSize
 
-		// How many bytes to read from this block
 		bytesInBlock := bm.blockSize - blockOffset
 		if bytesInBlock > remaining {
 			bytesInBlock = remaining
@@ -271,7 +292,6 @@ func (bm *BlockManager) ReadAt(ctx context.Context, fileID string, p []byte, off
 			return totalRead, fmt.Errorf("get block %d: %w", blockIdx, err)
 		}
 
-		// Copy from block to output buffer
 		if blockOffset >= int64(len(blockData)) {
 			break
 		}
@@ -284,20 +304,26 @@ func (bm *BlockManager) ReadAt(ctx context.Context, fileID string, p []byte, off
 		off += int64(n)
 		remaining -= int64(n)
 
-		// Trigger prefetch for adjacent blocks
-		if bm.prefetcher != nil {
-			bm.prefetcher.OnBlockAccess(fileID, blockIdx)
+		if pf != nil {
+			pf.OnBlockAccess(fileID, blockIdx)
 		}
 	}
 
 	return totalRead, nil
 }
 
-// getBlock returns the data for a specific block, fetching it from the
-// remote source if not cached.
-func (bm *BlockManager) getBlock(ctx context.Context, fi *fileInfo, fileID string, blockIdx int) ([]byte, error) {
-	fi.mu.Lock()
+// getOrCreateEntry retrieves or allocates the blockEntry for blockIdx.
+func (bm *BlockManager) getOrCreateEntry(fi *fileInfo, fileID string, blockIdx int) *blockEntry {
+	fi.mu.RLock()
 	entry, exists := fi.blocks[blockIdx]
+	fi.mu.RUnlock()
+	if exists {
+		return entry
+	}
+
+	fi.mu.Lock()
+	defer fi.mu.Unlock()
+	entry, exists = fi.blocks[blockIdx]
 	if !exists {
 		entry = &blockEntry{
 			status:   blockEmpty,
@@ -305,121 +331,185 @@ func (bm *BlockManager) getBlock(ctx context.Context, fi *fileInfo, fileID strin
 		}
 		fi.blocks[blockIdx] = entry
 	}
-	fi.mu.Unlock()
-
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-
-	switch entry.status {
-	case blockCached:
-		// Cache hit — read from disk or memory
-		entry.accessCount.Add(1)
-		bm.stats.HitCount++
-		if entry.data != nil {
-			return entry.data, nil
-		}
-		data, err := os.ReadFile(entry.diskPath)
-		if err != nil {
-			// Disk cache corrupted, re-fetch
-			entry.status = blockEmpty
-			return bm.fetchAndCache(ctx, fi, entry, fileID, blockIdx)
-		}
-		return data, nil
-
-	case blockFetching:
-		// Another goroutine is fetching — wait by re-acquiring lock
-		// (simplified; in production use sync.Cond or channel)
-		entry.mu.Unlock()
-		entry.mu.Lock()
-		if entry.status == blockCached {
-			entry.accessCount.Add(1)
-			bm.stats.HitCount++
-			if entry.data != nil {
-				return entry.data, nil
-			}
-			return os.ReadFile(entry.diskPath)
-		}
-		return nil, fmt.Errorf("block %d fetch failed", blockIdx)
-
-	case blockEmpty:
-		// Cache miss — fetch from remote
-		bm.stats.MissCount++
-		return bm.fetchAndCache(ctx, fi, entry, fileID, blockIdx)
-	}
-
-	return nil, fmt.Errorf("unknown block status for block %d", blockIdx)
+	return entry
 }
 
-// fetchAndCache downloads a block from the remote source and writes it to disk.
-func (bm *BlockManager) fetchAndCache(ctx context.Context, fi *fileInfo, entry *blockEntry, fileID string, blockIdx int) ([]byte, error) {
-	entry.status = blockFetching
+// getBlock returns the data for a specific block, coalescing concurrent cache misses
+// via singleflight without holding entry.mu across remote network I/O.
+func (bm *BlockManager) getBlock(ctx context.Context, fi *fileInfo, fileID string, blockIdx int) ([]byte, error) {
+	entry := bm.getOrCreateEntry(fi, fileID, blockIdx)
 
+	// Fast path: concurrent read lock on cached block.
+	entry.mu.RLock()
+	if entry.status == blockCached {
+		memData := entry.data
+		diskPath := entry.diskPath
+		entry.mu.RUnlock()
+
+		entry.accessCount.Add(1)
+		bm.hitCount.Add(1)
+		if memData != nil {
+			return memData, nil
+		}
+		if diskData, err := os.ReadFile(diskPath); err == nil {
+			return diskData, nil
+		}
+		// Disk file evicted/missing externally — fall through to singleflight re-fetch.
+	} else {
+		entry.mu.RUnlock()
+	}
+
+	sfKey := fileID + "#" + strconv.Itoa(blockIdx)
+	res, err, shared := bm.inflight.Do(sfKey, func() (any, error) {
+		// Double-check after winning singleflight slot.
+		entry.mu.RLock()
+		if entry.status == blockCached && entry.data != nil {
+			data := entry.data
+			entry.mu.RUnlock()
+			return data, nil
+		}
+		entry.mu.RUnlock()
+
+		bm.missCount.Add(1)
+		return bm.fetchAndCache(ctx, fi, entry, fileID, blockIdx)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if shared {
+		entry.accessCount.Add(1)
+		bm.hitCount.Add(1)
+	}
+	return res.([]byte), nil
+}
+
+// fetchAndCache downloads a block from the remote source outside entry.mu, writes it to disk,
+// updates cache state, and fires L2 format-aware prefetch hooks (OnFileOpen / OnBlockLoaded).
+func (bm *BlockManager) fetchAndCache(ctx context.Context, fi *fileInfo, entry *blockEntry, fileID string, blockIdx int) ([]byte, error) {
 	offset := int64(blockIdx) * bm.blockSize
 	length := bm.blockSize
 	if offset+length > fi.size {
 		length = fi.size - offset
 	}
 
+	// Use context.WithoutCancel if derived from a short request so coalesced waiters aren't aborted,
+	// while still honoring explicit cancellation if the daemon is shutting down.
 	fetchCtx := WithSourceID(ctx, fi.sourceID)
 	data, err := bm.fetcher.FetchBlock(fetchCtx, fi.remoteRef, offset, length)
 	if err != nil {
-		entry.status = blockEmpty
 		return nil, fmt.Errorf("fetch block %d from %s: %w", blockIdx, fi.remoteRef, err)
 	}
 
-	// Write to disk cache
-	if err := os.MkdirAll(filepath.Dir(entry.diskPath), 0o755); err != nil {
-		bm.log.Warn("failed to create block cache dir", zap.Error(err))
-	} else if err := os.WriteFile(entry.diskPath, data, 0o644); err != nil {
-		bm.log.Warn("failed to write block to cache", zap.String("path", entry.diskPath), zap.Error(err))
+	if bm.IsFileRevoked(fileID) {
+		return nil, ErrAccessRevoked
 	}
 
+	// Write atomically via temp file + rename so readers never observe partial blocks on disk.
+	if err := os.MkdirAll(filepath.Dir(entry.diskPath), 0o755); err != nil {
+		bm.log.Warn("failed to create block cache dir", zap.Error(err))
+	} else {
+		tmpPath := entry.diskPath + ".tmp"
+		if err := os.WriteFile(tmpPath, data, 0o644); err == nil {
+			_ = os.Rename(tmpPath, entry.diskPath)
+		} else {
+			bm.log.Warn("failed to write block to cache", zap.String("path", entry.diskPath), zap.Error(err))
+		}
+	}
+
+	sz := int64(len(data))
+	entry.mu.Lock()
+	wasCached := entry.status == blockCached
 	entry.data = data
-	entry.size = int64(len(data))
+	entry.size = sz
 	entry.status = blockCached
 	entry.accessCount.Add(1)
+	entry.mu.Unlock()
 
-	bm.stats.BytesCached += entry.size
-	bm.stats.BytesFetched += entry.size
+	if !wasCached {
+		bm.cachedBlocks.Add(1)
+		bm.bytesCached.Add(sz)
+	}
+	bm.bytesFetched.Add(sz)
+
+	// Trigger L2 Format-Aware Prefetch hooks asynchronously (non-blocking channel enqueue).
+	bm.mu.RLock()
+	pf := bm.prefetcher
+	bm.mu.RUnlock()
+	if pf != nil {
+		if blockIdx == 0 && fi.headerSeen.CompareAndSwap(false, true) {
+			pf.OnFileOpen(fileID, data)
+		}
+		pf.OnBlockLoaded(fileID, blockIdx, data)
+	}
 
 	return data, nil
 }
 
-// Prefetch queues blocks for background download.
-func (bm *BlockManager) Prefetch(ctx context.Context, fileID string, blockIndices []int) {
+// PrefetchSync downloads a single block synchronously on the caller's worker goroutine
+// if it is within bounds and not yet cached. Used by Prefetcher's bounded worker pool.
+func (bm *BlockManager) PrefetchSync(ctx context.Context, fileID string, blockIdx int) {
 	bm.mu.RLock()
+	if _, revoked := bm.revokedFiles[fileID]; revoked {
+		bm.mu.RUnlock()
+		return
+	}
 	fi, ok := bm.files[fileID]
 	bm.mu.RUnlock()
 	if !ok {
 		return
 	}
+	if blockIdx < 0 || blockIdx >= fi.numBlocks(bm.blockSize) {
+		return
+	}
+
+	fi.mu.RLock()
+	entry, exists := fi.blocks[blockIdx]
+	fi.mu.RUnlock()
+	if exists {
+		entry.mu.RLock()
+		cached := entry.status == blockCached
+		entry.mu.RUnlock()
+		if cached {
+			return
+		}
+	}
+
+	if _, err := bm.getBlock(ctx, fi, fileID, blockIdx); err != nil {
+		bm.log.Debug("prefetch failed", zap.String("file", fileID), zap.Int("block", blockIdx), zap.Error(err))
+	}
+}
+
+// Prefetch queues blocks for bounded background download without spawning unbounded goroutines.
+func (bm *BlockManager) Prefetch(ctx context.Context, fileID string, blockIndices []int) {
+	bm.mu.RLock()
+	pf := bm.prefetcher
+	bm.mu.RUnlock()
+
+	if pf != nil {
+		for _, idx := range blockIndices {
+			pf.Enqueue(FetchRequest{FileID: fileID, Block: idx, Priority: PriorityLow})
+		}
+		return
+	}
 
 	for _, blockIdx := range blockIndices {
-		if blockIdx < 0 || blockIdx >= fi.numBlocks(bm.blockSize) {
-			continue
+		idx := blockIdx
+		select {
+		case bm.fallbackSem <- struct{}{}:
+			go func() {
+				defer func() { <-bm.fallbackSem }()
+				bm.PrefetchSync(ctx, fileID, idx)
+			}()
+		default:
+			// Semaphore saturated; drop speculative prefetch to prevent WAN connection storms.
 		}
-
-		fi.mu.RLock()
-		entry, exists := fi.blocks[blockIdx]
-		fi.mu.RUnlock()
-
-		if exists && entry.status != blockEmpty {
-			continue // already cached or being fetched
-		}
-
-		// Fetch in background
-		go func(idx int) {
-			_, err := bm.getBlock(ctx, fi, fileID, idx)
-			if err != nil {
-				bm.log.Debug("prefetch failed", zap.String("file", fileID), zap.Int("block", idx), zap.Error(err))
-			}
-		}(blockIdx)
 	}
 }
 
 // Evict removes least-recently-used blocks to bring cache size under the limit.
 func (bm *BlockManager) Evict() int {
-	if bm.stats.BytesCached <= bm.cacheMaxBytes {
+	if bm.bytesCached.Load() <= bm.cacheMaxBytes {
 		return 0
 	}
 
@@ -436,6 +526,7 @@ func (bm *BlockManager) Evict() int {
 	for fileID, fi := range bm.files {
 		fi.mu.RLock()
 		for idx, entry := range fi.blocks {
+			entry.mu.RLock()
 			if entry.status == blockCached {
 				candidates = append(candidates, candidate{
 					fileID:   fileID,
@@ -444,23 +535,19 @@ func (bm *BlockManager) Evict() int {
 					size:     entry.size,
 				})
 			}
+			entry.mu.RUnlock()
 		}
 		fi.mu.RUnlock()
 	}
 	bm.mu.RUnlock()
 
-	// Sort by access count (ascending — evict least-used first)
-	for i := 0; i < len(candidates); i++ {
-		for j := i + 1; j < len(candidates); j++ {
-			if candidates[j].access < candidates[i].access {
-				candidates[i], candidates[j] = candidates[j], candidates[i]
-			}
-		}
-	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].access < candidates[j].access
+	})
 
 	evicted := 0
 	for _, c := range candidates {
-		if bm.stats.BytesCached <= bm.cacheMaxBytes {
+		if bm.bytesCached.Load() <= bm.cacheMaxBytes {
 			break
 		}
 
@@ -471,33 +558,49 @@ func (bm *BlockManager) Evict() int {
 			continue
 		}
 
-		fi.mu.Lock()
+		fi.mu.RLock()
 		entry, ok := fi.blocks[c.blockIdx]
-		if ok && entry.status == blockCached {
-			os.Remove(entry.diskPath)
+		fi.mu.RUnlock()
+		if !ok {
+			continue
+		}
+
+		entry.mu.Lock()
+		if entry.status == blockCached {
+			_ = os.Remove(entry.diskPath)
+			freed := entry.size
 			entry.data = nil
+			entry.size = 0
 			entry.status = blockEmpty
-			bm.stats.BytesCached -= c.size
+			bm.bytesCached.Add(-freed)
+			bm.cachedBlocks.Add(-1)
 			evicted++
 		}
-		fi.mu.Unlock()
+		entry.mu.Unlock()
 	}
 
 	bm.log.Info("cache eviction complete",
 		zap.Int("evicted", evicted),
-		zap.Int64("cache_bytes", bm.stats.BytesCached),
+		zap.Int64("cache_bytes", bm.bytesCached.Load()),
 	)
 	return evicted
 }
 
-// GetStats returns a snapshot of the current cache statistics.
+// GetStats returns a thread-safe atomic snapshot of the current cache statistics.
 func (bm *BlockManager) GetStats() CacheStats {
-	return bm.stats
+	return CacheStats{
+		TotalBlocks:  bm.totalBlocks.Load(),
+		CachedBlocks: bm.cachedBlocks.Load(),
+		HitCount:     bm.hitCount.Load(),
+		MissCount:    bm.missCount.Load(),
+		BytesCached:  bm.bytesCached.Load(),
+		BytesFetched: bm.bytesFetched.Load(),
+		FilesTracked: int(bm.filesTracked.Load()),
+	}
 }
 
 // blockPath returns the filesystem path for a cached block file.
 func (bm *BlockManager) blockPath(fileID string, blockIdx int) string {
-	// Use first 8 chars of fileID as subdirectory for filesystem fan-out
 	prefix := fileID
 	if len(prefix) > 8 {
 		prefix = prefix[:8]

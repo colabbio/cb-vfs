@@ -114,6 +114,11 @@ func (e *Engine) Run(ctx context.Context) ([]Result, error) {
 		return results, err
 	}
 
+	// Materialize typed Apache Parquet snapshots when format: parquet or csv+parquet is configured
+	if perr := dataset.MaterializeParquetSnapshots(e.outDir, e.cfg.Sources); perr != nil {
+		return results, fmt.Errorf("materialize parquet snapshots: %w", perr)
+	}
+
 	// Execute derived views (cross-source joins) if configured
 	if e.cfg.Dataset != nil && len(e.cfg.Dataset.DerivedViews) > 0 {
 		e.log.Info("executing derived views", zap.Int("count", len(e.cfg.Dataset.DerivedViews)))
