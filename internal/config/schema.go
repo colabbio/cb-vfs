@@ -37,7 +37,8 @@ type SetupConfig struct {
 // SourceConfig describes one data source to materialise.
 type SourceConfig struct {
 	ID          string              `yaml:"id"`
-	Type        string              `yaml:"type"` // omop | fhir | omero | orthanc | genomics | dicom | files
+	Type        string              `yaml:"type"` // omop | fhir | omero | orthanc | genomics | dicom | files | sql | bigquery
+	UpstreamRef string              `yaml:"upstream_ref,omitempty"` // Layer-L1 symbolic binding: proxy://(fhir|dicom|omero|omop)
 	DSNSecret   string              `yaml:"dsn_secret,omitempty"`
 	DSN         string              `yaml:"dsn,omitempty"`
 	Query       string              `yaml:"query,omitempty"`    // OMOP: SQL query

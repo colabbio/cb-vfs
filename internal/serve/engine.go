@@ -13,10 +13,10 @@ import (
 	"github.com/colabbio/medvfs/internal/adapters"
 	"github.com/colabbio/medvfs/internal/config"
 	"github.com/colabbio/medvfs/internal/dataset"
-	"github.com/colabbio/medvfs/internal/output"
 	"github.com/colabbio/medvfs/internal/setup"
 	"github.com/colabbio/medvfs/internal/vfs"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 // Engine orchestrates the serve lifecycle:
@@ -68,9 +68,21 @@ func (e *Engine) Run(ctx context.Context) error {
 	}
 	e.vfsImpl = v
 
-	// 3. Build adapters and collect file mappings
+	// 3. Build adapters, execute tabular snapshots in parallel (honoring setup.fail_fast),
+	//    and collect FileProvider mappings.
 	outDir := e.cfg.Storage.OutputDir
+	if outDir == "" && e.cfg.Storage.HostPath != "" {
+		outDir = e.cfg.Storage.HostPath
+	}
 	fuseVFS, isFUSE := e.vfsImpl.(*vfs.FUSEVFS)
+
+	parallelism := e.cfg.Setup.Parallelism
+	if parallelism <= 0 {
+		parallelism = 4
+	}
+	tabSem := make(chan struct{}, parallelism)
+	tabGroup, tabCtx := errgroup.WithContext(ctx)
+
 	for _, src := range e.cfg.Sources {
 		if isFUSE {
 			if authErr := fuseVFS.RegisterSourceAuth(src); authErr != nil {
@@ -82,26 +94,36 @@ func (e *Engine) Run(ctx context.Context) error {
 			return fmt.Errorf("create adapter %q: %w", src.ID, err)
 		}
 
-		// Check if adapter supports FileProvider
 		fp, isFileProvider := adapter.(adapters.FileProvider)
 		if !isFileProvider {
-			// Non-FileProvider adapters (FHIR, OMOP): run Fetch to produce CSV outputs
-			e.log.Info("running non-FileProvider adapter (tabular)",
-				zap.String("source", src.ID),
-				zap.String("type", src.Type),
-			)
-			progress := make(chan adapters.Event, 16)
-			go func() {
-				for range progress {
-				}
-			}() // drain
-			if err := adapter.Fetch(ctx, outDir, progress); err != nil {
-				e.log.Error("tabular adapter fetch failed",
-					zap.String("source", src.ID),
-					zap.Error(err),
+			srcCopy := src
+			adapterCopy := adapter
+			tabGroup.Go(func() error {
+				tabSem <- struct{}{}
+				defer func() { <-tabSem }()
+
+				e.log.Info("materializing immutable tabular snapshot for serve mount",
+					zap.String("source", srcCopy.ID),
+					zap.String("type", srcCopy.Type),
 				)
-			}
-			close(progress)
+				progress := make(chan adapters.Event, 16)
+				go func() {
+					for range progress {
+					}
+				}()
+				fetchErr := adapterCopy.Fetch(tabCtx, outDir, progress)
+				close(progress)
+				if fetchErr != nil {
+					if e.cfg.Setup.FailFast {
+						return fmt.Errorf("tabular source %q failed (fail_fast=true): %w", srcCopy.ID, fetchErr)
+					}
+					e.log.Error("tabular adapter fetch failed",
+						zap.String("source", srcCopy.ID),
+						zap.Error(fetchErr),
+					)
+				}
+				return nil
+			})
 			continue
 		}
 
@@ -120,7 +142,6 @@ func (e *Engine) Run(ctx context.Context) error {
 			zap.Int("files", len(mappings)),
 		)
 
-		// Start streaming if supported
 		sa, isStreaming := adapter.(adapters.StreamingAdapter)
 		if isStreaming {
 			go func(id string) {
@@ -135,8 +156,18 @@ func (e *Engine) Run(ctx context.Context) error {
 		}
 	}
 
-	// 4. Bridge tabular outputs (G6: FHIR/OMOP CSVs → VFS)
+	if err := tabGroup.Wait(); err != nil {
+		return err
+	}
+
+	// 4. Materialize typed Apache Parquet snapshots & bridge tabular outputs into VFS
 	if outDir != "" {
+		if perr := dataset.MaterializeParquetSnapshots(outDir, e.cfg.Sources); perr != nil {
+			if e.cfg.Setup.FailFast {
+				return fmt.Errorf("materialize parquet snapshots: %w", perr)
+			}
+			e.log.Error("parquet snapshot conversion failed", zap.Error(perr))
+		}
 		bridged := dataset.BridgeTabularOutputs(outDir, e.cfg.Sources, e.log)
 		if len(bridged) > 0 {
 			e.mu.Lock()
@@ -268,15 +299,11 @@ func (e *Engine) Run(ctx context.Context) error {
 		}
 	}
 
-	// 9. Start output syncer (G3)
+	// 9. Enforce strictly read-only MedVFS data-plane binary (colabbio/cb-vfs#19):
+	//    Cloud egress synchronization is isolated in the standalone `cb-egress-sync` sidecar
+	//    so `medvfs` links zero outbound object-storage write primitives.
 	if e.cfg.Output != nil && e.cfg.Output.Sync != nil && e.cfg.Output.Sync.Enabled {
-		syncer := output.NewSyncer(e.cfg.Output, "serve", e.log.Named("syncer"))
-		go func() {
-			if err := syncer.Start(ctx); err != nil {
-				e.log.Error("output syncer error", zap.Error(err))
-			}
-		}()
-		e.log.Info("output syncer started",
+		e.log.Warn("output.sync is disabled inside the read-only medvfs binary; run the segregated cb-egress-sync sidecar instead",
 			zap.String("local_dir", e.cfg.Output.LocalDir),
 			zap.String("target", e.cfg.Output.Sync.Target),
 		)

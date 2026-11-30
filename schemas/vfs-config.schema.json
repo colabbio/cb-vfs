@@ -234,13 +234,18 @@
         },
         "type": {
           "type": "string",
-          "enum": ["omop", "fhir", "omero", "orthanc", "dicom", "genomics"],
+          "enum": ["omop", "fhir", "omero", "orthanc", "dicom", "genomics", "files", "sql", "bigquery"],
           "description": "Adapter type to use for this source."
+        },
+        "upstream_ref": {
+          "type": "string",
+          "pattern": "^proxy://(fhir|dicom|omero|omop)(/[a-zA-Z0-9_-]+)?$",
+          "description": "Symbolic reference to a Layer-L1 protocol service in proxies.yaml (mutually exclusive with endpoint, dsn, dsn_secret, and Hop-2 auth.secret_ref)."
         },
         "endpoint": {
           "type": "string",
           "format": "uri",
-          "description": "Server endpoint URL (required for fhir, omero, orthanc)."
+          "description": "Server endpoint URL (required for fhir, omero, orthanc when upstream_ref is omitted)."
         },
         "dsn": {
           "type": "string",
@@ -283,15 +288,31 @@
         },
         {
           "if": { "properties": { "type": { "const": "fhir" } } },
-          "then": { "required": ["endpoint"] }
+          "then": { "anyOf": [{ "required": ["endpoint"] }, { "required": ["upstream_ref"] }] }
         },
         {
           "if": { "properties": { "type": { "const": "omero" } } },
-          "then": { "required": ["endpoint"] }
+          "then": { "anyOf": [{ "required": ["endpoint"] }, { "required": ["upstream_ref"] }] }
         },
         {
           "if": { "properties": { "type": { "const": "orthanc" } } },
-          "then": { "required": ["endpoint"] }
+          "then": { "anyOf": [{ "required": ["endpoint"] }, { "required": ["upstream_ref"] }] }
+        },
+        {
+          "if": { "required": ["upstream_ref"] },
+          "then": {
+            "not": {
+              "anyOf": [
+                { "required": ["endpoint"] },
+                { "required": ["dsn"] },
+                { "required": ["dsn_secret"] },
+                {
+                  "properties": { "auth": { "required": ["secret_ref"] } },
+                  "required": ["auth"]
+                }
+              ]
+            }
+          }
         },
         {
           "if": { "properties": { "type": { "const": "dicom" } } },
@@ -483,7 +504,7 @@
         },
         "format": {
           "type": "string",
-          "enum": ["csv", "json", "ndjson", "parquet"],
+          "enum": ["csv", "json", "ndjson", "parquet", "csv+parquet"],
           "default": "csv",
           "description": "Output format for materialised data."
         }

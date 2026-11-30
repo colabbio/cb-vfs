@@ -342,40 +342,54 @@ func ManifestToJSON(m *DatasetManifest) ([]byte, error) {
 
 // ─── FHIR/OMOP → VFS Bridge (G6) ────────────────────────────────────────────
 
-// BridgeTabularOutputs scans the output directory for CSV files produced by
-// non-FileProvider adapters (FHIR, OMOP) and returns FileMappings that can
-// be registered in the VFS, making EHR data accessible alongside images.
+// BridgeTabularOutputs scans the output directory for CSV and typed Parquet snapshots
+// produced by tabular adapters (OMOP, FHIR, SQL, BigQuery) and returns immutable FileMappings
+// with exact st_size for registration in the VFS.
 func BridgeTabularOutputs(outDir string, sources []config.SourceConfig, log *zap.Logger) []adapters.FileMapping {
 	var mappings []adapters.FileMapping
 
 	for _, src := range sources {
-		// Only bridge tabular sources that don't have FileProvider
-		if src.Type != "fhir" && src.Type != "omop" {
+		if !IsTabularSource(src.Type) {
 			continue
 		}
 
-		csvPath := filepath.Join(outDir, src.Materialize.Output)
-		info, err := os.Stat(csvPath)
-		if err != nil {
-			log.Debug("tabular output not found, skipping bridge",
+		candidates := []struct {
+			logicalPath string
+			contentType string
+		}{
+			{src.Materialize.Output, "text/csv"},
+		}
+		relParquet := ParquetOutputPath(src.Materialize.Output)
+		if relParquet != src.Materialize.Output {
+			candidates = append(candidates, struct {
+				logicalPath string
+				contentType string
+			}{relParquet, "application/vnd.apache.parquet"})
+		} else {
+			candidates[0].contentType = "application/vnd.apache.parquet"
+		}
+
+		for _, cand := range candidates {
+			fullPath := filepath.Join(outDir, cand.logicalPath)
+			info, err := os.Stat(fullPath)
+			if err != nil {
+				continue
+			}
+
+			mappings = append(mappings, adapters.FileMapping{
+				SourceID:    src.ID,
+				LogicalPath: cand.logicalPath,
+				RemoteRef:   "file://" + fullPath,
+				SizeBytes:   info.Size(),
+				ContentType: cand.contentType,
+			})
+
+			log.Info("bridged tabular snapshot to VFS",
 				zap.String("source", src.ID),
-				zap.String("path", csvPath),
+				zap.String("path", cand.logicalPath),
+				zap.Int64("bytes", info.Size()),
 			)
-			continue
 		}
-
-		mappings = append(mappings, adapters.FileMapping{
-			LogicalPath: src.Materialize.Output,
-			RemoteRef:   "file://" + csvPath,
-			SizeBytes:   info.Size(),
-			ContentType: "text/csv",
-		})
-
-		log.Info("bridged tabular output to VFS",
-			zap.String("source", src.ID),
-			zap.String("path", src.Materialize.Output),
-			zap.Int64("bytes", info.Size()),
-		)
 	}
 
 	return mappings

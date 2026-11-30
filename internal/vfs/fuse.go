@@ -119,7 +119,7 @@ func (v *FUSEVFS) Mount(ctx context.Context) error {
 
 	v.log.Info("FUSE mounted",
 		zap.String("mount_point", v.cfg.MountPoint),
-		zap.Int("files_tracked", v.bm.stats.FilesTracked),
+		zap.Int("files_tracked", v.bm.GetStats().FilesTracked),
 	)
 
 	// Wait for unmount or context cancellation
