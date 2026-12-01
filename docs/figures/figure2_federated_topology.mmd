@@ -1,30 +1,32 @@
 flowchart TD
     subgraph Coordinator["Multi-Center Study Coordinator / Open Science Hub"]
-        Spec["Declarative Study Contract (vfs.yaml + Nextflow/ML Container)"]
+        Spec["Invariant Study Contract (L3 study.yaml + L2 vfs.yaml)"]
         Registry["Federated Model Registry & SHA-256 Audit Log"]
     end
 
-    subgraph Hospital1["Hospital Node 1 (Sovereign Perimeter)"]
-        H1_Data["OMOP CDM + Orthanc PACS"] --> H1_VFS["MedVFS (Read-Only Mount)"]
-        H1_VFS --> H1_Pod["Sandboxed K8s Pod (NetworkPolicy Isolated)"]
-        H1_Pod --> H1_Manifest["manifest.json (SHA-256 Lineage)"]
+    subgraph Hospital1["Hospital Node 1 (Regime A: Corporate HIS/VNA Proxy)"]
+        H1_L1["proxies.yaml (mode: proxy / hybrid-staging)"] -.-> H1_VFS["MedVFS DaemonSet (Read-Only FUSE)"]
+        H1_Data["Corporate FHIR + OMOP + VNA PACS"] --> H1_VFS
+        H1_VFS -->|"HostToContainer Bind"| H1_Pod["Rootless Compute Pod (PodSecurity: restricted)"]
+        H1_Pod --> H1_Egress["cb-egress-sync + manifest.json (SHA-256)"]
     end
 
-    subgraph Hospital2["Hospital Node 2 (Sovereign Perimeter)"]
-        H2_Data["FHIR R4 + OMERO WSI"] --> H2_VFS["MedVFS (Read-Only Mount)"]
-        H2_VFS --> H2_Pod["Sandboxed K8s Pod (NetworkPolicy Isolated)"]
-        H2_Pod --> H2_Manifest["manifest.json (SHA-256 Lineage)"]
+    subgraph Hospital2["Hospital Node 2 (Regime B: Managed Local Stack)"]
+        H2_L1["proxies.yaml (mode: local)"] -.-> H2_VFS["MedVFS DaemonSet (Read-Only FUSE)"]
+        H2_Data["ColabBio HAPI FHIR + Orthanc + OMERO WSI"] --> H2_VFS
+        H2_VFS -->|"HostToContainer Bind"| H2_Pod["Rootless Compute Pod (NetworkPolicy Isolated)"]
+        H2_Pod --> H2_Egress["cb-egress-sync + manifest.json (SHA-256)"]
     end
 
-    subgraph OpenCloud["Public Open-Data Lake (Reproducible Baseline)"]
-        C_Data["TCGA / IDC (GCS / S3)"] --> C_VFS["MedVFS (HTTP Range)"]
-        C_VFS --> C_Pod["Benchmark Nextflow / ML Node"]
+    subgraph OpenCloud["Public Open-Data Lake (Regime C: Direct Cloud VFS)"]
+        C_Data["AWS Open Data (s3://tcga-2-open, s3://1000genomes)"] --> C_VFS["MedVFS (Pooled S3 Range + L2 Prefetch)"]
+        C_VFS --> C_Pod["Reproducible Benchmark Node (OpenSlide / samtools / DuckDB)"]
     end
 
-    Spec -->|"Deploy Study"| H1_VFS
-    Spec -->|"Deploy Study"| H2_VFS
-    Spec -->|"Validate Baseline"| C_VFS
+    Spec -->|"Deploy Invariant Contract"| H1_VFS
+    Spec -->|"Deploy Invariant Contract"| H2_VFS
+    Spec -->|"Validate Open Baseline"| C_VFS
 
-    H1_Pod -->|"Non-PHI Weights & Metrics Only"| Registry
-    H2_Pod -->|"Non-PHI Weights & Metrics Only"| Registry
-    C_Pod -->|"Open Benchmark Metrics"| Registry
+    H1_Egress -->|"Non-PHI Weights & Prototypes Only"| Registry
+    H2_Egress -->|"Non-PHI Weights & Prototypes Only"| Registry
+    C_Pod -->|"Reproducible Benchmark Metrics"| Registry

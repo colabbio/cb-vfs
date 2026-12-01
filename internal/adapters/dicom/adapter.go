@@ -108,7 +108,7 @@ func (a *Adapter) Fetch(ctx context.Context, outDir string, progress chan<- adap
 			if err := a.buildSymlinkTree(outDir); err != nil {
 				return fmt.Errorf("dicom adapter %q: symlink_tree: %w", a.cfg.ID, err)
 			}
-		case "fuse_tree":
+		case "fuse", "fuse_tree":
 			// fuse_tree is handled via BuildFileTree, not Fetch
 			a.log.Info("fuse_tree requested — use BuildFileTree for VFS mode")
 		default:
@@ -172,7 +172,7 @@ func (a *Adapter) BuildFileTree(ctx context.Context, outDir string, strategy str
 				fm.LocalPath = symlinkPath
 			}
 
-		case "fuse_tree":
+		case "fuse", "fuse_tree":
 			// FUSE mode: files are local, so RemoteRef is a file:// URI
 			// The FUSE layer can serve these directly via os.Open
 			fm.RemoteRef = "file://" + f.Path

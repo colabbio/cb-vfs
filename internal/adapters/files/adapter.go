@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"cloud.google.com/go/storage"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -231,7 +232,18 @@ func (a *Adapter) scanGCS(ctx context.Context, f *config.FilesConfig) ([]adapter
 // ─── S3 scanner ──────────────────────────────────────────────────────────────
 
 func (a *Adapter) scanS3(ctx context.Context, f *config.FilesConfig) ([]adapters.FileMapping, error) {
-	cfg, err := awsconfig.LoadDefaultConfig(ctx)
+	region := f.Region
+	if region == "" {
+		region = "us-east-1"
+	}
+	loadOpts := []func(*awsconfig.LoadOptions) error{
+		awsconfig.WithRegion(region),
+		awsconfig.WithRetryMaxAttempts(5),
+	}
+	if a.cfg.Auth != nil && strings.EqualFold(a.cfg.Auth.Type, "none") {
+		loadOpts = append(loadOpts, awsconfig.WithCredentialsProvider(aws.AnonymousCredentials{}))
+	}
+	cfg, err := awsconfig.LoadDefaultConfig(ctx, loadOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("load AWS config: %w", err)
 	}
@@ -254,9 +266,17 @@ func (a *Adapter) scanS3(ctx context.Context, f *config.FilesConfig) ([]adapters
 	})
 
 	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("S3 list (bucket=%s, prefix=%s): %w", f.Bucket, f.Prefix, err)
+		var page *s3.ListObjectsV2Output
+		var pageErr error
+		for attempt := 1; attempt <= 4; attempt++ {
+			page, pageErr = paginator.NextPage(ctx)
+			if pageErr == nil {
+				break
+			}
+			time.Sleep(time.Duration(attempt*500) * time.Millisecond)
+		}
+		if pageErr != nil {
+			return nil, fmt.Errorf("S3 list (bucket=%s, prefix=%s): %w", f.Bucket, f.Prefix, pageErr)
 		}
 
 		for _, obj := range page.Contents {

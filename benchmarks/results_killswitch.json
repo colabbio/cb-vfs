@@ -1,0 +1,14 @@
+{
+  "trials": 25,
+  "cached_blocks_per_trial": 1024,
+  "files_per_trial": 32,
+  "block_size_bytes": 65536,
+  "concurrent_readers": 16,
+  "p50_latency_ms": 26.514,
+  "p95_latency_ms": 60.535,
+  "p99_latency_ms": 63.039,
+  "max_latency_ms": 63.039,
+  "mean_latency_ms": 31.206,
+  "post_revoke_eacces_pct": 100,
+  "residual_disk_files": 0
+}

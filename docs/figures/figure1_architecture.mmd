@@ -1,14 +1,20 @@
 flowchart LR
-    Config["vfs.yaml (Declarative Manifest)"] --> Setup["medvfs setup (Batch Mode)"]
-    Config --> Serve["medvfs serve (Daemon Mode)"]
+    Proxies["proxies.yaml (L1 Site Gateways)"] -.->|"upstream_ref: proxy://*"| Config["vfs.yaml (L2 Declarative Manifest)"]
+    Config --> Setup["medvfs setup (Batch Mode)"]
+    Config --> Serve["medvfs serve (Read-Only Daemon)"]
 
-    subgraph SetupMode["Batch Materialization"]
-        Setup -->|"Parallel Extract & Transform"| Disk["Local Disk / PVC Snapshot"]
-        Disk -->|"Immutable SHA-256 Artifacts"| Audit["Nextflow Inputs / Regulatory Audits (ICH E6)"]
+    subgraph SetupMode["Batch Materialization & Parquet Snapshots"]
+        Setup -->|"Parallel errgroup + Snappy Parquet"| Disk["Immutable PVC Snapshot (.parquet / .csv)"]
+        Disk -->|"SHA-256 Lineage"| Audit["Nextflow / Regulatory Audit (ICH E6 / EU AI Act)"]
     end
 
-    subgraph ServeMode["Persistent FUSE Streaming"]
-        Serve -->|"HTTP Range + L1/L2/L3 Prefetch"| Cache["4 MB Block Cache (LRU)"]
-        Cache -->|"Read-Only POSIX Mount"| FUSE["/data/vfs (Zero-Copy WSI / DICOM / BAM)"]
-        Serve -->|"Control & Telemetry (:8090)"| API["HTTP/SSE API (/manifest, /dataset, /stats, /events)"]
+    subgraph ServeMode["Persistent FUSE Streaming & Active Governance"]
+        Serve -->|"Pooled HTTP Range + singleflight + L1/L2 TIFF/BigTIFF/BAM"| Cache["4 MB Block Cache (LRU + Priority Queues)"]
+        Cache -->|"DaemonSet HostToContainer (PodSecurity: restricted)"| FUSE["/data/vfs (Zero-Copy WSI / DICOM / BAM / Parquet)"]
+        DPO["DPO Hot Kill-Switch"] -.->|"EACCES + Block Purge"| Cache
+        Serve -->|"Telemetry (:8090)"| API["HTTP/SSE API (/manifest, /stats, /events)"]
+    end
+
+    subgraph EgressPlane["Segregated Egress Plane (Least Privilege)"]
+        Egress["cb-egress-sync (Isolated Sidecar)"] -->|"Non-PHI Checkpoints Only"| CloudOut["Authorized Study Registry"]
     end

@@ -459,7 +459,7 @@ func (a *Adapter) BuildFileTree(ctx context.Context, outDir string, strategy str
 					}
 					fm.LocalPath = localPath
 
-				case "symlink_tree", "fuse_tree":
+				case "symlink_tree", "fuse", "fuse_tree":
 					// For FUSE: RemoteRef already set, no local file
 					// Try to get size from metadata
 					fm.SizeBytes = 0 // will be resolved lazily by FUSE GetAttr

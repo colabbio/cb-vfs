@@ -96,9 +96,27 @@ func (d *DispatchFetcher) RegisterSourceFetcher(sourceID string, fetcher RemoteF
 	d.sourceClients[sourceID] = fetcher
 }
 
-// RegisterSourceAuth constructs and registers an authenticated HTTP/Proxy fetcher
+// RegisterSourceAuth constructs and registers an authenticated HTTP/Proxy or configured S3 fetcher
 // for sourceID from its SourceConfig (CB-SPEC-CRED-022 §5.3).
 func (d *DispatchFetcher) RegisterSourceAuth(src config.SourceConfig) error {
+	if (src.Files != nil && src.Files.Storage == "s3") || (src.Genomics != nil && src.Genomics.Storage == "s3") {
+		region := "us-east-1"
+		endpoint := ""
+		if src.Files != nil {
+			if src.Files.Region != "" {
+				region = src.Files.Region
+			}
+			endpoint = src.Files.Endpoint
+		} else if src.Genomics != nil {
+			if src.Genomics.Region != "" {
+				region = src.Genomics.Region
+			}
+			endpoint = src.Genomics.Endpoint
+		}
+		anon := src.Auth != nil && strings.EqualFold(src.Auth.Type, "none")
+		d.RegisterSourceFetcher(src.ID, NewConfigurableS3Fetcher(region, endpoint, anon, d.log))
+		return nil
+	}
 	if src.Auth == nil || src.Auth.Type == "" || src.Auth.Type == "none" {
 		return nil
 	}

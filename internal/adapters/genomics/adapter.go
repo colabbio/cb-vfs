@@ -29,11 +29,12 @@ import (
 
 // fileEntry represents one genomic file found during scanning.
 type fileEntry struct {
-	PatientID string
-	Format    string // bam | cram | vcf | fastq | bed | hdf5
-	Path      string // absolute local path or cloud URI (gs:// or s3://)
-	IndexPath string // empty if not applicable or not found
-	SizeBytes int64
+	PatientID      string
+	Format         string // bam | cram | vcf | fastq | bed | hdf5
+	Path           string // absolute local path or cloud URI (gs:// or s3://)
+	IndexPath      string // empty if not applicable or not found
+	SizeBytes      int64
+	IndexSizeBytes int64
 }
 
 // Adapter scans genomics storage and produces a manifest CSV.
@@ -163,7 +164,7 @@ func (a *Adapter) BuildFileTree(ctx context.Context, outDir string, strategy str
 		}
 
 		switch strategy {
-		case "fuse_tree":
+		case "fuse", "fuse_tree":
 			fm.RemoteRef = pathToRemoteRef(e.Path, g.Storage)
 
 		case "download", "symlink_tree":
@@ -205,11 +206,12 @@ func (a *Adapter) BuildFileTree(ctx context.Context, outDir string, strategy str
 
 			idxFm := adapters.FileMapping{
 				LogicalPath: idxLogical,
+				SizeBytes:   e.IndexSizeBytes,
 				ContentType: "application/octet-stream",
 			}
 
 			switch strategy {
-			case "fuse_tree":
+			case "fuse", "fuse_tree":
 				idxFm.RemoteRef = pathToRemoteRef(e.IndexPath, g.Storage)
 			case "download", "symlink_tree":
 				if g.Storage == "nfs" {
@@ -220,14 +222,12 @@ func (a *Adapter) BuildFileTree(ctx context.Context, outDir string, strategy str
 				}
 			}
 
-			// Get index file size for NFS (we have stat access)
-			if g.Storage == "nfs" {
+			// Get index file size for NFS if not already set
+			if g.Storage == "nfs" && idxFm.SizeBytes <= 0 {
 				if info, statErr := os.Stat(e.IndexPath); statErr == nil {
 					idxFm.SizeBytes = info.Size()
 				}
 			}
-			// For GCS/S3, index size was not captured during scan;
-			// FUSE will query FileSize on first Getattr.
 
 			mappings = append(mappings, idxFm)
 		}
@@ -387,7 +387,8 @@ func (a *Adapter) scanS3(ctx context.Context) ([]fileEntry, error) {
 	g := a.cfg.Genomics
 	extSet := buildExtSet(g.Formats)
 
-	client, err := newS3Client(ctx, g.Endpoint, g.Region)
+	anonymous := a.cfg.Auth != nil && strings.EqualFold(a.cfg.Auth.Type, "none")
+	client, err := newS3Client(ctx, g.Endpoint, g.Region, anonymous)
 	if err != nil {
 		return nil, fmt.Errorf("S3 client: %w", err)
 	}
@@ -398,6 +399,10 @@ func (a *Adapter) scanS3(ctx context.Context) ([]fileEntry, error) {
 	objs, err := listS3Objects(ctx, client, g.Bucket, g.Prefix)
 	if err != nil {
 		return nil, err
+	}
+	listedSizes := make(map[string]int64, len(objs))
+	for _, o := range objs {
+		listedSizes[o.Key] = o.Size
 	}
 
 	for _, obj := range objs {
@@ -424,12 +429,14 @@ func (a *Adapter) scanS3(ctx context.Context) ([]fileEntry, error) {
 			Path:      uri,
 			SizeBytes: obj.Size,
 		}
-		if g.ValidateIndex {
-			idxURI, err := findS3Index(ctx, client, g.Bucket, obj.Key, g.Endpoint, format)
-			if err != nil {
-				return nil, fmt.Errorf("missing S3 index for %s: %w", uri, err)
+		idxURI, idxSize, idxErr := findS3Index(ctx, client, g.Bucket, obj.Key, g.Endpoint, format, listedSizes)
+		if idxErr != nil {
+			if g.ValidateIndex {
+				return nil, fmt.Errorf("missing S3 index for %s: %w", uri, idxErr)
 			}
+		} else {
 			entry.IndexPath = idxURI
+			entry.IndexSizeBytes = idxSize
 		}
 		entries = append(entries, entry)
 		count++

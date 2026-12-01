@@ -1,39 +1,61 @@
-# MedVFS WSI Cache & Prefetch Benchmark
+# MedVFS Reproducible Benchmark Suite
 
-Reproducible benchmark comparing **MedVFS** (`medvfs serve` with 4 MB LRU block cache + 3-level format-aware prefetch) against generic cloud FUSE mounts (`gcsfuse`, `s3fs`) under real **OpenSlide** multi-resolution tile extraction.
+Reproducible empirical evaluation suite for **MedVFS** covering:
+1. **BM-1 — Live Remote S3 25-Slide WSI Streaming (`vfs-s3-tcga-25slides.yaml` & `wsi_cache_benchmark.py`):** OpenSlide 40× (`Level 0`) `256×256` random tile extraction across 25 public TCGA `.svs` slides on AWS Open Data (`s3://tcga-2-open`, `us-east-1`, anonymous access).
+2. **BM-2 — Generic Cloud FUSE & Multi-Level Prefetch Ablation (`run_ablation_benchmark.py`):** Controlled 2-epoch ablation across generic cloud FUSE (`rclone mount --vfs-cache-mode off`), `MedVFS (No-Prefetch, 4 MB LRU + singleflight)`, `MedVFS (L1 Sequential)`, and `MedVFS (L1+L2 Format-Aware Classic TIFF + BigTIFF)`.
+3. **BM-3 — Multimodal Genomics BAM/BAI & Clinical Cohort Parquet vs. CSV (`multimodal_bam_parquet_benchmark.py`):**
+   - Live `samtools view -c` regional query (`20:10000000-10100000`) on indexed 1000 Genomes `NA12878` chr20 `.bam` + `.bai` (`s3://1000genomes`, `us-east-1`) over MedVFS FUSE.
+   - 50,000-patient clinical oncology cohort `.parquet` (Snappy) vs. `.csv` queried via `DuckDB` and `PyArrow` over MedVFS FUSE.
+4. **BM-4 — DPO Hot Kill-Switch Latency Microbenchmark (`internal/vfs/bigtiff_ablation_test.go`):** `p50`/`p95`/`p99` grant revocation and disk block eviction latency across 1,024 cached blocks under 16 concurrent readers.
+
+---
 
 ## Prerequisites
 
-- Built `medvfs` binary (`make build`)
-- Python 3.10+ with `openslide-python` and `Pillow` (`pip install openslide-python pillow`)
-- Optional baselines: `gcsfuse` or `s3fs`
+- Built `medvfs` binary (`go build -o medvfs ./cmd/medvfs`)
+- Linux host with `/dev/fuse` and `fusermount3`
+- `samtools` and (optional for generic FUSE baseline) `rclone`
+- Python 3.10+ virtualenv with `openslide-bin`, `openslide-python`, `Pillow`, `pyarrow`, and `duckdb`
 
-## Running the Benchmark
+---
 
-1. Start MedVFS daemon in read-only FUSE mode:
+## Running All Four Benchmarks
 
-```bash
-./medvfs serve -c benchmarks/vfs-tcga-benchmark.yaml --port 8090
-```
-
-2. (Optional) Mount the same bucket with `gcsfuse` for baseline comparison:
+### BM-1: 25-Slide Live Remote S3 Benchmark
 
 ```bash
-mkdir -p /tmp/gcsfuse-bench
-gcsfuse --implicit-dirs gdc-tcga-phs000178-open /tmp/gcsfuse-bench
-```
-
-3. Run the 2-epoch OpenSlide tile-extraction benchmark (20–50 slides recommended):
-
-```bash
+./medvfs serve -c benchmarks/vfs-s3-tcga-25slides.yaml --port 18090 &
 python3 benchmarks/wsi_cache_benchmark.py \
-  --mounts medvfs=/tmp/medvfs-bench gcsfuse=/tmp/gcsfuse-bench \
-  --max-slides 30 \
-  --tiles-per-slide 64 \
+  --mounts medvfs=/tmp/medvfs-s3-25-mount \
+  --max-slides 25 \
+  --tiles-per-slide 32 \
   --epochs 2 \
-  --stats-url http://127.0.0.1:8090/stats \
-  --output-json benchmarks/results.json \
-  --output-csv benchmarks/results.csv
+  --stats-url http://127.0.0.1:18090/stats \
+  --output-json benchmarks/results_s3_25slides.json
 ```
 
-The script reports median and p95 **Time-to-First-Tile (TTFT)**, **throughput (tiles/s)**, **cache hit rate**, and **bytes fetched** per epoch.
+### BM-2: Generic FUSE & L1/L2 Prefetch Ablation
+
+```bash
+python3 benchmarks/run_ablation_benchmark.py \
+  --medvfs-bin ./medvfs \
+  --slides 5 \
+  --tiles-per-slide 32 \
+  --epochs 2 \
+  --output-json benchmarks/results_ablation.json
+```
+
+### BM-3: Multimodal Genomics BAM/BAI + Clinical Parquet vs. CSV
+
+```bash
+python3 benchmarks/multimodal_bam_parquet_benchmark.py \
+  --medvfs-bin ./medvfs \
+  --output-json benchmarks/results_multimodal.json
+```
+
+### BM-4: DPO Hot Kill-Switch Revocation Latency
+
+```bash
+MEDVFS_KILLSWITCH_JSON=benchmarks/results_killswitch.json \
+  go test -v ./internal/vfs -run TestHotKillSwitchLatencyMicrobenchmark
+```

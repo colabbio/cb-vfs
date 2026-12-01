@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/user"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -62,10 +63,16 @@ func NewFUSEVFS(cfg *config.FUSEConfig) (*FUSEVFS, error) {
 		return nil, err
 	}
 
-	// Configure prefetcher
+	// Configure prefetcher (honoring enabled: false and strategy: "none" | "sequential" | "format_aware" | "manifest")
 	readAhead := 3
 	concurrency := 4
+	strategy := PrefetchStrategyFormatAware
 	if cfg.Prefetch != nil {
+		if !cfg.Prefetch.Enabled || strings.EqualFold(cfg.Prefetch.Strategy, PrefetchStrategyNone) {
+			strategy = PrefetchStrategyNone
+		} else if cfg.Prefetch.Strategy != "" {
+			strategy = cfg.Prefetch.Strategy
+		}
 		if cfg.Prefetch.ReadAheadBlocks > 0 {
 			readAhead = cfg.Prefetch.ReadAheadBlocks
 		}
@@ -73,7 +80,7 @@ func NewFUSEVFS(cfg *config.FUSEConfig) (*FUSEVFS, error) {
 			concurrency = cfg.Prefetch.ConcurrentFetchers
 		}
 	}
-	pf := NewPrefetcher(bm, readAhead, concurrency, log)
+	pf := NewPrefetcherWithStrategy(bm, readAhead, concurrency, strategy, log)
 	bm.SetPrefetcher(pf)
 
 	// Resolve current uid/gid for file ownership
@@ -147,20 +154,30 @@ func (v *FUSEVFS) AddSource(sourceID string, mappings []adapters.FileMapping) er
 	v.mappings[sourceID] = mappings
 	v.mu.Unlock()
 
+	df, hasDF := v.bm.fetcher.(*DispatchFetcher)
 	for _, m := range mappings {
 		srcID := m.SourceID
 		if srcID == "" {
 			srcID = sourceID
 		}
+		if hasDF && m.RemoteRef != "" {
+			df.BindRefToSource(m.RemoteRef, srcID)
+		}
+		sizeBytes := m.SizeBytes
+		if sizeBytes <= 0 && m.RemoteRef != "" && v.bm.fetcher != nil {
+			if resolvedSize, szErr := v.bm.fetcher.FileSize(WithSourceID(context.Background(), srcID), m.RemoteRef); szErr == nil && resolvedSize > 0 {
+				sizeBytes = resolvedSize
+			}
+		}
 		// Register file in block manager with its sourceID
-		v.bm.RegisterFileWithSource(srcID, m.LogicalPath, m.RemoteRef, m.SizeBytes)
+		v.bm.RegisterFileWithSource(srcID, m.LogicalPath, m.RemoteRef, sizeBytes)
 
 		// Register format for prefetch
 		ext := fileExtension(m.LogicalPath)
 		v.pf.RegisterFileExtension(m.LogicalPath, ext)
 
 		// Add to FUSE directory tree
-		v.rootNode.addFile(m.LogicalPath, m.SizeBytes, m.LogicalPath, v.bm, v.mountTime, v.uid, v.gid)
+		v.rootNode.addFile(m.LogicalPath, sizeBytes, m.LogicalPath, v.bm, v.mountTime, v.uid, v.gid)
 	}
 
 	v.log.Info("source added to VFS",

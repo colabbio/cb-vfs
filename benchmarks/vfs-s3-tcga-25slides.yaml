@@ -1,0 +1,43 @@
+# Reproducible 25-Slide Live AWS S3 TCGA Benchmark Manifest for MedVFS
+# Uses anonymous public access against AWS Open Data (s3://tcga-2-open, us-east-1).
+version: "1"
+metadata:
+  name: tcga-s3-25slides-wsi-benchmark
+
+storage:
+  type: emptydir
+  output_dir: /tmp/medvfs-s3-25-output
+
+mount:
+  path: /tmp/medvfs-s3-25-mount
+  readonly: true
+
+serve:
+  port: 18090
+  fuse:
+    mount_point: /tmp/medvfs-s3-25-mount
+    cache_dir: /tmp/medvfs-s3-25-cache
+    cache_max_gb: 20
+    block_size_mb: 4
+    allow_other: false
+    prefetch:
+      enabled: true
+      strategy: format_aware
+      concurrent_fetchers: 8
+      read_ahead_blocks: 2
+
+sources:
+  - id: tcga_open_wsi
+    type: files
+    auth:
+      type: none
+    files:
+      storage: s3
+      bucket: tcga-2-open
+      region: us-east-1
+      prefix: ""
+      patterns:
+        - "*.svs"
+      max_files: 25
+    materialize:
+      output: wsi/

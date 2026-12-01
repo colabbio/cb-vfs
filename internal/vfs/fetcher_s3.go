@@ -21,6 +21,9 @@ import (
 // with a high-concurrency HTTP transport and bounded per-attempt timeouts.
 type S3Fetcher struct {
 	client       *s3.Client
+	region       string
+	endpoint     string
+	anonymous    bool
 	log          *zap.Logger
 	mu           sync.Mutex
 	blockTimeout time.Duration
@@ -29,13 +32,33 @@ type S3Fetcher struct {
 	bytesRead    int64
 }
 
-// NewS3Fetcher creates an S3Fetcher.
+// NewS3Fetcher creates an S3Fetcher using default AWS credential resolution.
 func NewS3Fetcher(client *s3.Client, log *zap.Logger) *S3Fetcher {
 	if log == nil {
 		log = zap.NewNop()
 	}
 	return &S3Fetcher{
 		client:       client,
+		region:       "us-east-1",
+		log:          log,
+		blockTimeout: DefaultBlockFetchTimeout,
+		maxAttempts:  defaultBlockMaxAttempts,
+	}
+}
+
+// NewConfigurableS3Fetcher creates an S3Fetcher with explicit region, custom endpoint,
+// and optional anonymous unsigned request mode (for AWS Open Data public buckets).
+func NewConfigurableS3Fetcher(region, endpoint string, anonymous bool, log *zap.Logger) *S3Fetcher {
+	if log == nil {
+		log = zap.NewNop()
+	}
+	if region == "" {
+		region = "us-east-1"
+	}
+	return &S3Fetcher{
+		region:       region,
+		endpoint:     endpoint,
+		anonymous:    anonymous,
 		log:          log,
 		blockTimeout: DefaultBlockFetchTimeout,
 		maxAttempts:  defaultBlockMaxAttempts,
@@ -56,13 +79,37 @@ func (f *S3Fetcher) Init(ctx context.Context) error {
 		Transport: NewTunedHTTPTransport(),
 	}
 
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithHTTPClient(httpClient))
+	region := f.region
+	if region == "" {
+		region = "us-east-1"
+	}
+	loadOpts := []func(*awsconfig.LoadOptions) error{
+		awsconfig.WithHTTPClient(httpClient),
+		awsconfig.WithRegion(region),
+		awsconfig.WithRetryMaxAttempts(5),
+	}
+	if f.anonymous {
+		loadOpts = append(loadOpts, awsconfig.WithCredentialsProvider(aws.AnonymousCredentials{}))
+	}
+
+	cfg, err := awsconfig.LoadDefaultConfig(ctx, loadOpts...)
 	if err != nil {
 		return fmt.Errorf("s3 fetcher: load AWS config: %w", err)
 	}
 
-	f.client = s3.NewFromConfig(cfg)
-	f.log.Info("S3 fetcher initialized with tuned connection pool")
+	var clientOpts []func(*s3.Options)
+	if f.endpoint != "" {
+		clientOpts = append(clientOpts, func(o *s3.Options) {
+			o.BaseEndpoint = aws.String(f.endpoint)
+			o.UsePathStyle = true
+		})
+	}
+
+	f.client = s3.NewFromConfig(cfg, clientOpts...)
+	f.log.Info("S3 fetcher initialized with tuned connection pool",
+		zap.String("region", region),
+		zap.Bool("anonymous", f.anonymous),
+	)
 	return nil
 }
 
@@ -106,7 +153,7 @@ func (f *S3Fetcher) FetchBlock(ctx context.Context, remoteRef string, offset, le
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(time.Duration(attempt*150) * time.Millisecond):
+		case <-time.After(time.Duration(attempt*400) * time.Millisecond):
 		}
 	}
 	return nil, lastErr

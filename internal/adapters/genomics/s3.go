@@ -1,13 +1,11 @@
 // s3.go — S3/MinIO backend helpers for the genomics adapter.
-// Requires: github.com/aws/aws-sdk-go-v2 (go get github.com/aws/aws-sdk-go-v2/...)
-// Credentials: AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY env vars, or IAM instance role.
-// For MinIO: set endpoint in genomics.endpoint
 package genomics
 
 import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -20,13 +18,19 @@ type s3Object struct {
 	Size int64
 }
 
-// newS3Client creates an S3 client, optionally pointing to a custom endpoint (MinIO).
-func newS3Client(ctx context.Context, endpoint, region string) (*s3.Client, error) {
-	opts := []func(*config.LoadOptions) error{}
+// newS3Client creates an S3 client, optionally pointing to a custom endpoint (MinIO)
+// or using unsigned anonymous credentials for public Open Data buckets.
+func newS3Client(ctx context.Context, endpoint, region string, anonymous bool) (*s3.Client, error) {
+	opts := []func(*config.LoadOptions) error{
+		config.WithRetryMaxAttempts(5),
+	}
 	if region != "" {
 		opts = append(opts, config.WithRegion(region))
 	} else {
 		opts = append(opts, config.WithRegion("us-east-1")) // default, required by SDK
+	}
+	if anonymous {
+		opts = append(opts, config.WithCredentialsProvider(aws.AnonymousCredentials{}))
 	}
 
 	cfg, err := config.LoadDefaultConfig(ctx, opts...)
@@ -52,9 +56,17 @@ func listS3Objects(ctx context.Context, client *s3.Client, bucket, prefix string
 		Prefix: aws.String(prefix),
 	})
 	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("S3 list objects (bucket=%s, prefix=%s): %w", bucket, prefix, err)
+		var page *s3.ListObjectsV2Output
+		var pageErr error
+		for attempt := 1; attempt <= 4; attempt++ {
+			page, pageErr = paginator.NextPage(ctx)
+			if pageErr == nil {
+				break
+			}
+			time.Sleep(time.Duration(attempt*500) * time.Millisecond)
+		}
+		if pageErr != nil {
+			return nil, fmt.Errorf("S3 list objects (bucket=%s, prefix=%s): %w", bucket, prefix, pageErr)
 		}
 		for _, obj := range page.Contents {
 			objects = append(objects, s3Object{
@@ -66,11 +78,11 @@ func listS3Objects(ctx context.Context, client *s3.Client, bucket, prefix string
 	return objects, nil
 }
 
-// findS3Index checks whether an index object exists in S3/MinIO.
-func findS3Index(ctx context.Context, client *s3.Client, bucket, objKey, endpoint, format string) (string, error) {
+// findS3Index checks whether an index object exists in S3/MinIO (first in listedSizes map, then via HeadObject).
+func findS3Index(ctx context.Context, client *s3.Client, bucket, objKey, endpoint, format string, listedSizes map[string]int64) (string, int64, error) {
 	candidates, ok := indexExts[format]
 	if !ok {
-		return "", nil
+		return "", 0, nil
 	}
 
 	base := objKey
@@ -81,18 +93,38 @@ func findS3Index(ctx context.Context, client *s3.Client, bucket, objKey, endpoin
 		}
 	}
 
+	var candidateKeys []string
 	for _, idxExt := range candidates {
-		candidate := base + idxExt
-		_, err := client.HeadObject(ctx, &s3.HeadObjectInput{
+		candidateKeys = append(candidateKeys, base+idxExt)
+	}
+	if format == "bam" {
+		candidateKeys = append(candidateKeys, objKey+".bai")
+	}
+
+	for _, candidate := range candidateKeys {
+		if sz, found := listedSizes[candidate]; found && sz > 0 {
+			if endpoint != "" {
+				return fmt.Sprintf("%s/%s/%s", strings.TrimRight(endpoint, "/"), bucket, candidate), sz, nil
+			}
+			return fmt.Sprintf("s3://%s/%s", bucket, candidate), sz, nil
+		}
+	}
+
+	for _, candidate := range candidateKeys {
+		head, err := client.HeadObject(ctx, &s3.HeadObjectInput{
 			Bucket: aws.String(bucket),
 			Key:    aws.String(candidate),
 		})
 		if err == nil {
-			if endpoint != "" {
-				return fmt.Sprintf("%s/%s/%s", strings.TrimRight(endpoint, "/"), bucket, candidate), nil
+			var sz int64
+			if head.ContentLength != nil {
+				sz = *head.ContentLength
 			}
-			return fmt.Sprintf("s3://%s/%s", bucket, candidate), nil
+			if endpoint != "" {
+				return fmt.Sprintf("%s/%s/%s", strings.TrimRight(endpoint, "/"), bucket, candidate), sz, nil
+			}
+			return fmt.Sprintf("s3://%s/%s", bucket, candidate), sz, nil
 		}
 	}
-	return "", fmt.Errorf("index not found in S3 for s3://%s/%s (tried %v)", bucket, objKey, candidates)
+	return "", 0, fmt.Errorf("index not found in S3 for s3://%s/%s (tried %v)", bucket, objKey, candidates)
 }
