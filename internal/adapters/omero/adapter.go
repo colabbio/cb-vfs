@@ -598,7 +598,7 @@ func (a *Adapter) BuildFileTree(ctx context.Context, outDir string, strategy str
 			}
 			fm.LocalPath = localPath
 
-		case "symlink_tree", "fuse_tree":
+		case "symlink_tree", "fuse", "fuse_tree":
 			// FUSE mode: RemoteRef points to OMERO.web original file endpoint
 		}
 

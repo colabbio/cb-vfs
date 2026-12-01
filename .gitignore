@@ -1,4 +1,7 @@
-
-# Added by ColabBio workflow hygiene
-bin/
-medvfs
+# ColabBio cb-vfs ignore rules
+/bin/
+/medvfs
+/cb-egress-sync
+docs/medvfs_article.pdf
+__pycache__/
+*.pyc

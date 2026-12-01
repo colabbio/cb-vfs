@@ -170,7 +170,7 @@
         },
         "strategy": {
           "type": "string",
-          "enum": ["sequential", "format_aware", "manifest"],
+          "enum": ["none", "sequential", "format_aware", "manifest"],
           "default": "format_aware",
           "description": "Prefetch strategy: sequential (L1), format_aware (L1+L2), manifest (L1+L2+L3)."
         },

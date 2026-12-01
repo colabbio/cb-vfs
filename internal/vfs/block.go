@@ -337,6 +337,9 @@ func (bm *BlockManager) getOrCreateEntry(fi *fileInfo, fileID string, blockIdx i
 // getBlock returns the data for a specific block, coalescing concurrent cache misses
 // via singleflight without holding entry.mu across remote network I/O.
 func (bm *BlockManager) getBlock(ctx context.Context, fi *fileInfo, fileID string, blockIdx int) ([]byte, error) {
+	if bm.IsFileRevoked(fileID) {
+		return nil, ErrAccessRevoked
+	}
 	entry := bm.getOrCreateEntry(fi, fileID, blockIdx)
 
 	// Fast path: concurrent read lock on cached block.
@@ -419,6 +422,14 @@ func (bm *BlockManager) fetchAndCache(ctx context.Context, fi *fileInfo, entry *
 
 	sz := int64(len(data))
 	entry.mu.Lock()
+	if bm.IsFileRevoked(fileID) {
+		_ = os.Remove(entry.diskPath)
+		entry.data = nil
+		entry.size = 0
+		entry.status = blockEmpty
+		entry.mu.Unlock()
+		return nil, ErrAccessRevoked
+	}
 	wasCached := entry.status == blockCached
 	entry.data = data
 	entry.size = sz
