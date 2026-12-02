@@ -62,7 +62,9 @@ func main() {
 		if runID == "default" && vfsCfg.Metadata.RunID != "" {
 			runID = vfsCfg.Metadata.RunID
 		}
+		pm, _ := config.LoadProxyManifest(proxiesPath)
 		engine := output.NewSinkEngine(vfsCfg.Sinks, runID, grantID, log)
+		engine.SetProxies(pm)
 		if err := engine.Run(ctx, time.Duration(interval)*time.Second); err != nil {
 			log.Error("sink engine terminated with error", zap.Error(err))
 			os.Exit(1)
