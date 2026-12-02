@@ -23,10 +23,16 @@ import (
 // SinkEngine executes declarative transactional sinks defined in vfs.yaml (CB-SPEC-MEDVFS-SINKS-045).
 type SinkEngine struct {
 	sinks   []config.SinkConfig
+	proxies *config.ProxyManifest
 	runID   string
 	grantID string
 	log     *zap.Logger
 	synced  map[string]time.Time
+}
+
+// SetProxies attaches Layer-L1 proxies.yaml so clinical sinks enforce Deny-by-Default write_policy.
+func (e *SinkEngine) SetProxies(pm *config.ProxyManifest) {
+	e.proxies = pm
 }
 
 // NewSinkEngine constructs a SinkEngine for the given declarative sinks.
@@ -129,8 +135,24 @@ func (e *SinkEngine) commitSink(ctx context.Context, sk config.SinkConfig) error
 }
 
 func (e *SinkEngine) commitArtifact(ctx context.Context, sk config.SinkConfig, localPath string) error {
+	if err := ValidateSinkWritePolicy(&sk, e.proxies); err != nil {
+		return err
+	}
+
 	baseName := filepath.Base(localPath)
 	sinkType := strings.ToLower(strings.TrimSpace(sk.Type))
+
+	// Clinical transactional sink drivers (Phase 2)
+	switch sinkType {
+	case "omero-annotations":
+		return e.commitOmeroAnnotations(ctx, sk, localPath)
+	case "dicom-stow":
+		return e.commitDicomStow(ctx, sk, localPath)
+	case "fhir-inbox":
+		return e.commitFhirInbox(ctx, sk, localPath)
+	case "omop-derived":
+		return e.commitOmopDerived(ctx, sk, localPath, e.proxies)
+	}
 
 	// Format-specific validation before any commit
 	var stampedPayload []byte

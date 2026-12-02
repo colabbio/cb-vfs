@@ -9,12 +9,22 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// WritePolicyConfig controls hospital IT Deny-by-Default writeback permissions
+// for cb-egress-sync sinks (CB-SPEC-MEDVFS-SINKS-045 §4.1).
+type WritePolicyConfig struct {
+	Enabled        bool     `yaml:"enabled"`
+	WritableScopes []string `yaml:"writable_scopes,omitempty"`
+	TargetSchema   string   `yaml:"target_schema,omitempty"`
+	SinkSecretRef  string   `yaml:"sink_secret_ref,omitempty"`
+}
+
 // ProxyProtocolSpec describes a single Layer-L1 protocol block in proxies.yaml.
 type ProxyProtocolSpec struct {
-	Mode         string `yaml:"mode"` // proxy | hybrid-staging | local
-	ProxyService string `yaml:"proxyService,omitempty"`
-	InternalURL  string `yaml:"internal_url,omitempty"`
-	InternalDSN  string `yaml:"internal_dsn,omitempty"`
+	Mode         string             `yaml:"mode"` // proxy | hybrid-staging | local
+	ProxyService string             `yaml:"proxyService,omitempty"`
+	InternalURL  string             `yaml:"internal_url,omitempty"`
+	InternalDSN  string             `yaml:"internal_dsn,omitempty"`
+	WritePolicy  *WritePolicyConfig `yaml:"write_policy,omitempty"`
 }
 
 // ProxyManifest models the Layer-L1 ClinicalProxyConfig / NodeProxyConfig manifest (proxies.yaml).
