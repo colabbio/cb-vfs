@@ -10,6 +10,7 @@ type VFSConfig struct {
 	Dataset  *DatasetConfig `yaml:"dataset,omitempty"`
 	Output   *OutputConfig  `yaml:"output,omitempty"`
 	Sources  []SourceConfig `yaml:"sources"`
+	Sinks    []SinkConfig   `yaml:"sinks,omitempty"`
 	Mount    MountConfig    `yaml:"mount"`
 }
 
@@ -507,4 +508,22 @@ type SyncConfig struct {
 
 	// OnExit ensures a final sync when the process exits.
 	OnExit bool `yaml:"on_exit,omitempty"`
+}
+
+// SinkConfig defines a declarative transactional egress sink executed by cb-egress-sync
+// (CB-SPEC-MEDVFS-SINKS-045).
+type SinkConfig struct {
+	ID            string      `yaml:"id"`
+	Type          string      `yaml:"type"` // posix | s3 | gcs | minio | omero-annotations | dicom-stow | omop-derived | fhir-bundle | fhir-inbox | parquet
+	WatchGlob     string      `yaml:"watch_glob"`
+	TargetURI     string      `yaml:"target_uri,omitempty"`
+	Endpoint      string      `yaml:"endpoint,omitempty"`
+	Bucket        string      `yaml:"bucket,omitempty"`
+	Prefix        string      `yaml:"prefix,omitempty"`
+	Region        string      `yaml:"region,omitempty"`
+	Boundary      string      `yaml:"boundary,omitempty"` // intra_node | off_node
+	UpstreamRef   string      `yaml:"upstream_ref,omitempty"`
+	RequiredScope string      `yaml:"required_scope,omitempty"`
+	EnforceStatus string      `yaml:"enforce_status,omitempty"`
+	Auth          *AuthConfig `yaml:"auth,omitempty"`
 }

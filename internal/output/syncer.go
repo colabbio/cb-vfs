@@ -13,6 +13,7 @@ import (
 
 	"cloud.google.com/go/storage"
 	"github.com/colabbio/medvfs/internal/config"
+	"github.com/fsnotify/fsnotify"
 	"go.uber.org/zap"
 )
 
@@ -55,6 +56,14 @@ func (s *Syncer) Start(ctx context.Context) error {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	var watcherEvents <-chan fsnotify.Event
+	if watcher, wErr := fsnotify.NewWatcher(); wErr == nil {
+		defer watcher.Close()
+		if err := watcher.Add(s.cfg.LocalDir); err == nil {
+			watcherEvents = watcher.Events
+		}
+	}
+
 	s.log.Info("output syncer started",
 		zap.String("local_dir", s.cfg.LocalDir),
 		zap.String("target", s.resolveTarget()),
@@ -71,6 +80,12 @@ func (s *Syncer) Start(ctx context.Context) error {
 				}
 			}
 			return nil
+		case ev, ok := <-watcherEvents:
+			if ok && (ev.Has(fsnotify.Write) || ev.Has(fsnotify.Create) || ev.Has(fsnotify.Rename)) {
+				if err := s.syncOnce(ctx); err != nil {
+					s.log.Error("fsnotify sync iteration failed", zap.Error(err))
+				}
+			}
 		case <-ticker.C:
 			if err := s.syncOnce(ctx); err != nil {
 				s.log.Error("sync iteration failed", zap.Error(err))
@@ -115,13 +130,18 @@ func (s *Syncer) syncOnce(ctx context.Context) error {
 	return err
 }
 
-// uploadFile uploads a local file to a GCS URI.
+// uploadFile uploads a local file to a gs://, s3://, or atomic file:// target URI.
 func (s *Syncer) uploadFile(ctx context.Context, localPath, remotePath string) error {
-	if strings.HasPrefix(remotePath, "gs://") {
+	switch {
+	case strings.HasPrefix(remotePath, "gs://"):
 		return s.uploadGCS(ctx, localPath, remotePath)
+	case strings.HasPrefix(remotePath, "s3://"):
+		return uploadS3File(ctx, localPath, remotePath, "", "", nil)
+	case strings.HasPrefix(remotePath, "file://"):
+		return writeFileAtomic(localPath, strings.TrimPrefix(remotePath, "file://"))
+	default:
+		return fmt.Errorf("unsupported sync target scheme: %s", remotePath)
 	}
-	// S3 and other schemes can be added here
-	return fmt.Errorf("unsupported sync target scheme: %s", remotePath)
 }
 
 // uploadGCS uploads a file to Google Cloud Storage.
