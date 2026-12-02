@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -29,6 +30,13 @@ var (
 	log         *zap.Logger
 )
 
+type exitCodeError struct {
+	code int
+	err  error
+}
+
+func (e *exitCodeError) Error() string { return e.err.Error() }
+
 func main() {
 	var err error
 	log, err = zap.NewDevelopment()
@@ -45,9 +53,13 @@ func main() {
 	root.PersistentFlags().StringVarP(&cfgPath, "config", "c", "vfs.yaml", "path to vfs.yaml")
 	root.PersistentFlags().StringVar(&proxiesPath, "proxies", "", "optional path to Layer-L1 proxies.yaml (falls back to COLABBIO_PROXY_CONFIG_PATH)")
 
-	root.AddCommand(cmdSetup(), cmdValidate(), cmdVersion(), cmdServe())
+	root.AddCommand(cmdSetup(), cmdValidate(), cmdDoctor(), cmdVersion(), cmdServe())
 
 	if err := root.Execute(); err != nil {
+		var ec *exitCodeError
+		if errors.As(err, &ec) {
+			os.Exit(ec.code)
+		}
 		os.Exit(1)
 	}
 }
