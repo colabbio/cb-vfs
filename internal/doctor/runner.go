@@ -47,6 +47,7 @@ func (r *Runner) Run(ctx context.Context, opts Options) *DoctorReport {
 		netChecks    []CheckResult
 		formatChecks []CheckResult
 		govChecks    []CheckResult
+		sinkChecks   []CheckResult
 		wg           sync.WaitGroup
 	)
 
@@ -88,15 +89,22 @@ func (r *Runner) Run(ctx context.Context, opts Options) *DoctorReport {
 		govChecks = runGovSuite(runCtx, opts, cfg, pm)
 	}()
 
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sinkChecks = runSinksSuite(runCtx, opts, cfg, pm)
+	}()
+
 	wg.Wait()
 
-	allChecks := make([]CheckResult, 0, 16)
+	allChecks := make([]CheckResult, 0, 20)
 	allChecks = append(allChecks, envChecks...)
 	allChecks = append(allChecks, cacheChecks...)
 	allChecks = append(allChecks, cfgChecks...)
 	allChecks = append(allChecks, netChecks...)
 	allChecks = append(allChecks, formatChecks...)
 	allChecks = append(allChecks, govChecks...)
+	allChecks = append(allChecks, sinkChecks...)
 
 	summary := summarize(allChecks, opts.Strict)
 

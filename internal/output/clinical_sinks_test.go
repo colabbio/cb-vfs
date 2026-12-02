@@ -117,3 +117,50 @@ func TestClinicalSinks_OmeroDicomFhirDrivers(t *testing.T) {
 		t.Fatalf("expected stamped preliminary FHIR bundle, got %s", fhirBody)
 	}
 }
+
+func TestClinicalSinks_OmopDerivedHTTP(t *testing.T) {
+	var omopBody string
+	omopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		omopBody = string(b)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer omopSrv.Close()
+
+	tmp := t.TempDir()
+	pqPath := filepath.Join(tmp, "features.omop_measurement.parquet")
+	validParquet := append([]byte("PAR1"), make([]byte, 8)...)
+	validParquet = append(validParquet, []byte("PAR1")...)
+	if err := os.WriteFile(pqPath, validParquet, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pm := &config.ProxyManifest{}
+	pm.Spec.OMOP = &config.ProxyProtocolSpec{
+		Mode:        "proxy",
+		InternalURL: omopSrv.URL,
+		WritePolicy: &config.WritePolicyConfig{
+			Enabled:        true,
+			WritableScopes: []string{"derived_schema_append"},
+			TargetSchema:   "omop_colabbio_derived",
+		},
+	}
+
+	engine := NewSinkEngine([]config.SinkConfig{
+		{
+			ID:            "omop_ai_biomarkers",
+			Type:          "omop-derived",
+			WatchGlob:     pqPath,
+			UpstreamRef:   "proxy://omop",
+			RequiredScope: "derived_schema_append",
+		},
+	}, "run-omop", "GRANT-OMOP-1", zap.NewNop())
+	engine.SetProxies(pm)
+
+	if err := engine.CommitOnce(context.Background()); err != nil {
+		t.Fatalf("omop-derived CommitOnce failed: %v", err)
+	}
+	if !strings.Contains(omopBody, `"omop_colabbio_derived"`) || !strings.Contains(omopBody, `"RUO_PRELIMINARY"`) {
+		t.Fatalf("unexpected omop-derived payload: %s", omopBody)
+	}
+}
