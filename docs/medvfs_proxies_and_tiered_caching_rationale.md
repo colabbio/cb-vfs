@@ -113,3 +113,19 @@ sources:
     materialize:
       output: archives/manifest.csv
 ```
+
+---
+
+## 6. Benchmark Attribution: Isolating `MedVFS` I/O Gains vs. `SlideLab` / `TRIDENT` Compute
+
+To keep the `SlideLab` and `PAC` benchmarks scientifically rigorous and transparent for peer review, we separate **storage/I/O gains** from **preprocessing/model compute**:
+
+1. **`MedVFS` Elevates Both `SlideLab` and `TRIDENT`:**
+   * `MedVFS` operates at the **I/O, tiered caching, and clinical governance layer**, replacing full-slide staging (`--wsi_cache`) with 4 MB block streaming, per-source storage tiers (`hot_nvme` / `warm_ssd` / `cold_hdd`), and DPO-governed proxies.
+   * Consequently, **any** extractor (`SlideLab` or `TRIDENT`) mounted on `/data/vfs` inherits zero-disk streaming and tiered caching speedups over remote storage.
+2. **Where `SlideLab` and `TRIDENT` Actually Compete (Compute & QC Stage):**
+   * **Segmentation & QC speed:** `SlideLab` uses fast deterministic CPU H&E Otsu thresholding, Laplacian blur filtering, pen-mark removal, and Macenko stain normalization, making its preprocessing stage faster than `TRIDENT` with neural segmentation (`HEST`, observed at ~37 s/WSI on NVIDIA L4).
+   * **Encoder parity:** When `TRIDENT` is run with `--segmenter otsu` and the same patch encoder (`ResNet50` or `UNI v1`) on `/data/vfs`, both tools are GPU-bound by the PyTorch forward pass and achieve comparable encoding throughput.
+3. **Recommended Benchmark Framing:**
+   * **Axis 1 (I/O & Storage):** Compare `--wsi_cache` (full-slide NVMe copy) vs. `MedVFS` (`/data/vfs` block streaming + `hot_nvme` tier) holding the extractor fixed.
+   * **Axis 2 (Segmentation, QC & Downstream MIL):** Compare `SlideLab` (Otsu + QC + Macenko) vs. `TRIDENT` (`Otsu` and `HEST`/`GrandQC`) both reading from `/data/vfs` with the same fixed encoder and `ABMIL` / `MAMMOTH` classifier.
