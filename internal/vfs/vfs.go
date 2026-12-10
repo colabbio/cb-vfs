@@ -110,7 +110,12 @@ func New(cfg *config.VFSConfig, strategy string) (VFS, error) {
 		if cfg.Serve == nil || cfg.Serve.FUSE == nil {
 			return nil, fmt.Errorf("FUSE strategy requires serve.fuse configuration")
 		}
-		return NewFUSEVFS(cfg.Serve.FUSE)
+		fvfs, err := NewFUSEVFS(cfg.Serve.FUSE)
+		if err != nil {
+			return nil, err
+		}
+		fvfs.ConfigureSourceTiers(cfg.Sources)
+		return fvfs, nil
 	case StrategyDownload, StrategySymlinkTree:
 		stagingDir := ""
 		if cfg != nil {

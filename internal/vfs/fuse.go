@@ -63,6 +63,16 @@ func NewFUSEVFS(cfg *config.FUSEConfig) (*FUSEVFS, error) {
 		return nil, err
 	}
 
+	if cfg.CacheTiers != nil {
+		tiers := make(map[string]string, len(cfg.CacheTiers))
+		for name, tc := range cfg.CacheTiers {
+			tiers[name] = tc.Path
+		}
+		if err := bm.SetCacheTiers(tiers); err != nil {
+			return nil, err
+		}
+	}
+
 	// Configure prefetcher (honoring enabled: false and strategy: "none" | "sequential" | "format_aware" | "manifest")
 	readAhead := 3
 	concurrency := 4
@@ -97,6 +107,15 @@ func NewFUSEVFS(cfg *config.FUSEConfig) (*FUSEVFS, error) {
 		uid:       uid,
 		gid:       gid,
 	}, nil
+}
+
+// ConfigureSourceTiers binds each configured sourceID to its optional cache_tier.
+func (v *FUSEVFS) ConfigureSourceTiers(sources []config.SourceConfig) {
+	for _, src := range sources {
+		if src.CacheTier != "" {
+			v.bm.BindSourceTier(src.ID, src.CacheTier)
+		}
+	}
 }
 
 // Mount activates the FUSE filesystem. It blocks until ctx is cancelled.
