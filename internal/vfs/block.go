@@ -77,6 +77,10 @@ type BlockManager struct {
 	// revokedFiles maps fileID -> grantID for files evicted via hot DPO Kill-Switch.
 	revokedFiles map[string]string
 
+	// tierDirs maps tierName -> local directory path, and sourceTiers maps sourceID -> tierName.
+	tierDirs    map[string]string
+	sourceTiers map[string]string
+
 	// inflight coalesces concurrent demand reads and speculative prefetches for (fileID, blockIdx).
 	inflight singleflight.Group
 
@@ -145,6 +149,8 @@ func NewBlockManager(blockSize int64, cacheDir string, cacheMaxBytes int64, fetc
 		fetcher:       fetcher,
 		files:         make(map[string]*fileInfo),
 		revokedFiles:  make(map[string]string),
+		tierDirs:      make(map[string]string),
+		sourceTiers:   make(map[string]string),
 		log:           log,
 		fallbackSem:   make(chan struct{}, 8),
 	}, nil
@@ -209,6 +215,43 @@ func (bm *BlockManager) SetPrefetcher(p *Prefetcher) {
 	bm.mu.Lock()
 	defer bm.mu.Unlock()
 	bm.prefetcher = p
+}
+
+// SetCacheTiers configures named local disk tier directories (e.g. hot_nvme, warm_ssd, cold_hdd).
+func (bm *BlockManager) SetCacheTiers(tiers map[string]string) error {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	for name, dir := range tiers {
+		if dir == "" {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "blocks"), 0o755); err != nil {
+			return fmt.Errorf("create tier %q cache dir: %w", name, err)
+		}
+		bm.tierDirs[name] = dir
+	}
+	return nil
+}
+
+// BindSourceTier binds a sourceID to a named cache tier.
+func (bm *BlockManager) BindSourceTier(sourceID, tier string) {
+	if sourceID == "" || tier == "" {
+		return
+	}
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	bm.sourceTiers[sourceID] = tier
+}
+
+func (bm *BlockManager) resolveCacheDirForSource(sourceID string) string {
+	bm.mu.RLock()
+	defer bm.mu.RUnlock()
+	if tier, ok := bm.sourceTiers[sourceID]; ok {
+		if dir, ok := bm.tierDirs[tier]; ok && dir != "" {
+			return dir
+		}
+	}
+	return bm.cacheDir
 }
 
 // RegisterFile registers a new virtual file for block-based access.
@@ -325,9 +368,10 @@ func (bm *BlockManager) getOrCreateEntry(fi *fileInfo, fileID string, blockIdx i
 	defer fi.mu.Unlock()
 	entry, exists = fi.blocks[blockIdx]
 	if !exists {
+		dir := bm.resolveCacheDirForSource(fi.sourceID)
 		entry = &blockEntry{
 			status:   blockEmpty,
-			diskPath: bm.blockPath(fileID, blockIdx),
+			diskPath: bm.blockPathInDir(dir, fileID, blockIdx),
 		}
 		fi.blocks[blockIdx] = entry
 	}
@@ -610,11 +654,15 @@ func (bm *BlockManager) GetStats() CacheStats {
 	}
 }
 
-// blockPath returns the filesystem path for a cached block file.
+// blockPath returns the filesystem path for a cached block file in the default cacheDir.
 func (bm *BlockManager) blockPath(fileID string, blockIdx int) string {
+	return bm.blockPathInDir(bm.cacheDir, fileID, blockIdx)
+}
+
+func (bm *BlockManager) blockPathInDir(baseDir, fileID string, blockIdx int) string {
 	prefix := fileID
 	if len(prefix) > 8 {
 		prefix = prefix[:8]
 	}
-	return filepath.Join(bm.cacheDir, "blocks", prefix, fmt.Sprintf("%s_%06d.blk", fileID, blockIdx))
+	return filepath.Join(baseDir, "blocks", prefix, fmt.Sprintf("%s_%06d.blk", fileID, blockIdx))
 }
