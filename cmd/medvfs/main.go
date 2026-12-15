@@ -53,7 +53,7 @@ func main() {
 	root.PersistentFlags().StringVarP(&cfgPath, "config", "c", "vfs.yaml", "path to vfs.yaml")
 	root.PersistentFlags().StringVar(&proxiesPath, "proxies", "", "optional path to Layer-L1 proxies.yaml (falls back to COLABBIO_PROXY_CONFIG_PATH)")
 
-	root.AddCommand(cmdSetup(), cmdValidate(), cmdDoctor(), cmdVersion(), cmdServe())
+	root.AddCommand(cmdSetup(), cmdValidate(), cmdDoctor(), cmdVersion(), cmdServe(), cmdCsi())
 
 	if err := root.Execute(); err != nil {
 		var ec *exitCodeError
