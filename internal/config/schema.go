@@ -53,6 +53,7 @@ type SourceConfig struct {
 	Files       *FilesConfig        `yaml:"files,omitempty"`
 	SQL         *SQLConfig          `yaml:"sql,omitempty"`
 	BigQuery    *BigQueryConfig     `yaml:"bigquery,omitempty"`
+	CacheTier   string              `yaml:"cache_tier,omitempty"`
 	Materialize MaterializeConfig   `yaml:"materialize"`
 }
 
@@ -294,6 +295,12 @@ type ServeConfig struct {
 	HTTPProxyFallback bool `yaml:"http_proxy_fallback,omitempty"`
 }
 
+// CacheTierConfig defines a named local disk tier for FUSE block caching.
+type CacheTierConfig struct {
+	Path  string `yaml:"path"`
+	MaxGB int    `yaml:"max_gb,omitempty"`
+}
+
 // FUSEConfig controls the FUSE mount and block-based cache.
 type FUSEConfig struct {
 	// MountPoint is the local directory where the VFS will be mounted.
@@ -303,6 +310,10 @@ type FUSEConfig struct {
 	// CacheDir is the local directory for the block cache.
 	// Example: "/var/cache/medvfs"
 	CacheDir string `yaml:"cache_dir"`
+
+	// CacheTiers maps tier names (e.g. "hot_nvme", "warm_ssd", "cold_hdd")
+	// to dedicated local disk paths for per-source block routing.
+	CacheTiers map[string]CacheTierConfig `yaml:"cache_tiers,omitempty"`
 
 	// CacheMaxGB is the maximum disk usage for the block cache (default: 50).
 	CacheMaxGB int `yaml:"cache_max_gb,omitempty"`
