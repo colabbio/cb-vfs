@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -171,6 +172,9 @@ func (a *Adapter) Fetch(ctx context.Context, outputDir string, progress chan<- a
 
 func (a *Adapter) queryStudies(ctx context.Context) ([]dicomStudy, error) {
 	params := url.Values{"includefield": {"all"}}
+	if a.cfg.Orthanc != nil && a.cfg.Orthanc.MaxStudies > 0 {
+		params.Set("limit", strconv.Itoa(a.cfg.Orthanc.MaxStudies))
+	}
 	if f := a.cfg.Orthanc.StudyFilter; f != nil {
 		if f.Modality != "" {
 			params.Set("ModalitiesInStudy", f.Modality)
@@ -480,7 +484,7 @@ func (a *Adapter) BuildFileTree(ctx context.Context, outDir string, strategy str
 
 // querySeries fetches series list for a study via QIDO-RS.
 func (a *Adapter) querySeries(ctx context.Context, studyUID string) ([]dicomStudy, error) {
-	u := fmt.Sprintf("%s/studies/%s/series?includefield=all", a.base, studyUID)
+	u := fmt.Sprintf("%s/studies/%s/series?includefield=all&limit=20", a.base, studyUID)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	a.setAuth(req)
 	req.Header.Set("Accept", "application/dicom+json")
@@ -502,7 +506,7 @@ func (a *Adapter) querySeries(ctx context.Context, studyUID string) ([]dicomStud
 
 // queryInstances fetches instance list for a study/series via QIDO-RS.
 func (a *Adapter) queryInstances(ctx context.Context, studyUID, seriesUID string) ([]dicomStudy, error) {
-	u := fmt.Sprintf("%s/studies/%s/series/%s/instances?includefield=all",
+	u := fmt.Sprintf("%s/studies/%s/series/%s/instances?includefield=all&limit=50",
 		a.base, studyUID, seriesUID)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	a.setAuth(req)

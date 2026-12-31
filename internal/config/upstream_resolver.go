@@ -18,13 +18,31 @@ type WritePolicyConfig struct {
 	SinkSecretRef  string   `yaml:"sink_secret_ref,omitempty"`
 }
 
+// ProxyAuthSpec models the Layer-L1 auth block in proxy.v1alpha1.schema.json.
+type ProxyAuthSpec struct {
+	Type      string `yaml:"type"`
+	SecretRef string `yaml:"secret_ref,omitempty"`
+}
+
+// ProxyUpstreamBlock models the external/hospital upstream block in proxy.v1alpha1.schema.json.
+type ProxyUpstreamBlock struct {
+	URL       string         `yaml:"url,omitempty"`
+	WebURL    string         `yaml:"webUrl,omitempty"`
+	WadoRsURL string         `yaml:"wadoRsUrl,omitempty"`
+	QidoRsURL string         `yaml:"qidoRsUrl,omitempty"`
+	JdbcURL   string         `yaml:"jdbcUrl,omitempty"`
+	Auth      *ProxyAuthSpec `yaml:"auth,omitempty"`
+}
+
 // ProxyProtocolSpec describes a single Layer-L1 protocol block in proxies.yaml.
 type ProxyProtocolSpec struct {
-	Mode         string             `yaml:"mode"` // proxy | hybrid-staging | local
-	ProxyService string             `yaml:"proxyService,omitempty"`
-	InternalURL  string             `yaml:"internal_url,omitempty"`
-	InternalDSN  string             `yaml:"internal_dsn,omitempty"`
-	WritePolicy  *WritePolicyConfig `yaml:"write_policy,omitempty"`
+	Mode         string              `yaml:"mode"` // proxy | hybrid-staging | local
+	ProxyService string              `yaml:"proxyService,omitempty"`
+	InternalURL  string              `yaml:"internal_url,omitempty"`
+	InternalDSN  string              `yaml:"internal_dsn,omitempty"`
+	Upstream     *ProxyUpstreamBlock `yaml:"upstream,omitempty"`
+	Auth         *ProxyAuthSpec      `yaml:"auth,omitempty"`
+	WritePolicy  *WritePolicyConfig  `yaml:"write_policy,omitempty"`
 }
 
 // ProxyManifest models the Layer-L1 ClinicalProxyConfig / NodeProxyConfig manifest (proxies.yaml).
@@ -155,13 +173,36 @@ func ResolveUpstreamRefs(cfg *VFSConfig, proxyCfg *ProxyManifest) error {
 		if src.Auth != nil && strings.TrimSpace(src.Auth.GrantID) != "" {
 			effectiveGrant = strings.TrimSpace(src.Auth.GrantID)
 		}
+		authType := resolveEffectiveProxyAuthType(protoSpec)
 
 		if proto == "omop" {
-			src.DSN = resolveInternalOmopDSN(protoSpec, effectiveGrant)
+			if authType == "none" {
+				src.DSN = resolveInternalOmopDSN(protoSpec, "")
+			} else {
+				src.DSN = resolveInternalOmopDSN(protoSpec, effectiveGrant)
+			}
 			continue
 		}
 
-		src.Endpoint = resolveInternalHTTPEndpoint(proto, protoSpec)
+		endpoint, dicomWebPath := resolveInternalHTTPEndpointAndPath(proto, protoSpec)
+		src.Endpoint = endpoint
+		if proto == "dicom" && (strings.HasPrefix(endpoint, "http://") || strings.HasPrefix(endpoint, "https://")) {
+			if src.Orthanc == nil {
+				src.Orthanc = &OrthancQueryConfig{}
+			}
+			if dicomWebPath != "" && strings.TrimSpace(src.Orthanc.DICOMwebPath) == "" {
+				src.Orthanc.DICOMwebPath = dicomWebPath
+			}
+		}
+
+		if authType == "none" {
+			src.Auth = &AuthConfig{
+				Type:                 "none",
+				PropagateCohortGrant: false,
+			}
+			continue
+		}
+
 		token := studyToken
 		if token == "" {
 			token = "dev-token"
@@ -228,11 +269,45 @@ func validateAdapterMatchesProtocol(adapterType, proto string) error {
 	return nil
 }
 
+func resolveEffectiveProxyAuthType(spec *ProxyProtocolSpec) string {
+	if spec == nil {
+		return ""
+	}
+	if spec.Upstream != nil && spec.Upstream.Auth != nil && strings.TrimSpace(spec.Upstream.Auth.Type) != "" {
+		return strings.ToLower(strings.TrimSpace(spec.Upstream.Auth.Type))
+	}
+	if spec.Auth != nil && strings.TrimSpace(spec.Auth.Type) != "" {
+		return strings.ToLower(strings.TrimSpace(spec.Auth.Type))
+	}
+	return ""
+}
+
+func splitDICOMwebURL(rawURL string) (baseEndpoint string, dicomWebPath string) {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawURL), "/")
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return trimmed, ""
+	}
+	baseEndpoint = u.Scheme + "://" + u.Host
+	if u.Path != "" && u.Path != "/" {
+		dicomWebPath = u.Path
+	}
+	return baseEndpoint, dicomWebPath
+}
+
 func resolveInternalHTTPEndpoint(proto string, spec *ProxyProtocolSpec) string {
-	// Tier 1: Explicit internal_url or proxyService in proxies.yaml
+	ep, _ := resolveInternalHTTPEndpointAndPath(proto, spec)
+	return ep
+}
+
+func resolveInternalHTTPEndpointAndPath(proto string, spec *ProxyProtocolSpec) (string, string) {
+	// Tier 1a: Explicit internal_url or proxyService in proxies.yaml
 	if spec != nil {
 		if strings.TrimSpace(spec.InternalURL) != "" {
-			return strings.TrimRight(strings.TrimSpace(spec.InternalURL), "/")
+			if proto == "dicom" {
+				return splitDICOMwebURL(spec.InternalURL)
+			}
+			return strings.TrimRight(strings.TrimSpace(spec.InternalURL), "/"), ""
 		}
 		if strings.TrimSpace(spec.ProxyService) != "" {
 			svc := strings.TrimSpace(spec.ProxyService)
@@ -242,26 +317,46 @@ func resolveInternalHTTPEndpoint(proto string, spec *ProxyProtocolSpec) string {
 			if proto == "fhir" && !strings.HasSuffix(svc, "/fhir") {
 				svc = strings.TrimRight(svc, "/") + "/fhir"
 			}
-			return svc
+			return svc, ""
+		}
+		// Tier 1b: Direct upstream block in proxies.yaml (e.g. Public Commons IDR OMERO / NCI IDC DICOMweb)
+		if spec.Upstream != nil && spec.Mode != "local" {
+			if proto == "dicom" {
+				dicomURL := strings.TrimSpace(spec.Upstream.QidoRsURL)
+				if dicomURL == "" {
+					dicomURL = strings.TrimSpace(spec.Upstream.WadoRsURL)
+				}
+				if dicomURL == "" {
+					dicomURL = strings.TrimSpace(spec.Upstream.URL)
+				}
+				if dicomURL != "" {
+					return splitDICOMwebURL(dicomURL)
+				}
+			} else if strings.TrimSpace(spec.Upstream.URL) != "" {
+				return strings.TrimRight(strings.TrimSpace(spec.Upstream.URL), "/"), ""
+			}
 		}
 	}
 
 	// Tier 2: Orchestrator-injected environment variable
 	envKey := "COLABBIO_UPSTREAM_" + strings.ToUpper(proto) + "_URL"
 	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
-		return strings.TrimRight(v, "/")
+		if proto == "dicom" && strings.Contains(strings.TrimPrefix(strings.TrimPrefix(v, "https://"), "http://"), "/") {
+			return splitDICOMwebURL(v)
+		}
+		return strings.TrimRight(v, "/"), ""
 	}
 
 	// Tier 3: Invariant in-cluster Kubernetes Service DNS convention
 	switch proto {
 	case "fhir":
-		return "http://cb-fhir:8080/fhir"
+		return "http://cb-fhir:8080/fhir", ""
 	case "dicom":
-		return "http://cb-orthanc:8042"
+		return "http://cb-orthanc:8042", ""
 	case "omero":
-		return "http://cb-omero:4080"
+		return "http://cb-omero:4080", ""
 	default:
-		return "http://cb-" + proto + ":8080"
+		return "http://cb-" + proto + ":8080", ""
 	}
 }
 
@@ -269,6 +364,8 @@ func resolveInternalOmopDSN(spec *ProxyProtocolSpec, grantID string) string {
 	baseDSN := "postgres://cb_study_runner@cb-omop-db:5432/omop_cdm?sslmode=prefer"
 	if spec != nil && strings.TrimSpace(spec.InternalDSN) != "" {
 		baseDSN = strings.TrimSpace(spec.InternalDSN)
+	} else if spec != nil && spec.Upstream != nil && strings.TrimSpace(spec.Upstream.JdbcURL) != "" {
+		baseDSN = strings.TrimPrefix(strings.TrimSpace(spec.Upstream.JdbcURL), "jdbc:")
 	} else if envDSN := strings.TrimSpace(os.Getenv("COLABBIO_UPSTREAM_OMOP_DSN")); envDSN != "" {
 		baseDSN = envDSN
 	}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/colabbio/medvfs/internal/adapters"
 	"github.com/colabbio/medvfs/internal/config"
@@ -127,10 +128,25 @@ func (e *Engine) Run(ctx context.Context) error {
 			continue
 		}
 
-		// Build file tree
-		mappings, err := fp.BuildFileTree(ctx, outDir, strategy)
+		// Build file tree (bounded timeout + graceful degradation when setup.fail_fast == false)
+		treeCtx := ctx
+		var cancelTree context.CancelFunc
+		if !e.cfg.Setup.FailFast {
+			treeCtx, cancelTree = context.WithTimeout(ctx, 25*time.Second)
+		}
+		mappings, err := fp.BuildFileTree(treeCtx, outDir, strategy)
+		if cancelTree != nil {
+			cancelTree()
+		}
 		if err != nil {
-			return fmt.Errorf("build file tree for %q: %w", src.ID, err)
+			if e.cfg.Setup.FailFast {
+				return fmt.Errorf("build file tree for %q: %w", src.ID, err)
+			}
+			e.log.Warn("file provider upstream unreachable; continuing with remaining sources (fail_fast=false)",
+				zap.String("source", src.ID),
+				zap.Error(err),
+			)
+			continue
 		}
 
 		e.mu.Lock()

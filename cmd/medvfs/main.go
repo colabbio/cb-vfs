@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/colabbio/medvfs/internal/adapters"
 	"github.com/colabbio/medvfs/internal/adapters/bigquery"
@@ -198,6 +199,15 @@ func buildAdapterFactory(ctx context.Context) setup.AdapterFactory {
 			}
 			return genomics.New(src, log)
 		case "dicom":
+			if strings.HasPrefix(src.Endpoint, "http://") || strings.HasPrefix(src.Endpoint, "https://") || src.Orthanc != nil {
+				if src.Endpoint == "" {
+					return nil, fmt.Errorf("source %q: endpoint is required for DICOMweb source", src.ID)
+				}
+				if src.Orthanc == nil {
+					src.Orthanc = &config.OrthancQueryConfig{}
+				}
+				return orthanc.New(src, log), nil
+			}
 			if src.DICOM == nil {
 				return nil, fmt.Errorf("source %q: dicom: block is required", src.ID)
 			}
